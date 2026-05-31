@@ -515,7 +515,7 @@ class KiwiSDRClient:
         *,
         password: str = "",
         ident_user: str | None = None,
-    ):
+    ) -> None:
         """
         初始化 KiwiSDR 客户端
 
@@ -543,7 +543,7 @@ class KiwiSDRClient:
         self._low_cut_hz: int = 300
         self._high_cut_hz: int = 800
         self._decoder = _ImaAdpcmDecoder()
-        self._audio_queue: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=8)
+        self._audio_queue: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=32)
         self._event_queue: asyncio.Queue[KiwiClientEvent] = asyncio.Queue(maxsize=32)
         self._ready_event: asyncio.Event = asyncio.Event()
         self._reader_task: asyncio.Task[None] | None = None
@@ -552,6 +552,20 @@ class KiwiSDRClient:
         self._last_rx_monotonic: float = time.monotonic()
         self._last_snd_monotonic: float = time.monotonic()
         self.signal_strength: float = float("nan")
+        self.sample_rate_hz: int | None = None
+        self.audio_rate_hz: int | None = None
+        self._msg_keys_seen: set[str] = set()
+        self._time_related_msg_params: dict[str, str] = {}
+        self._last_snd_flags: int | None = None
+        self._last_snd_sequence: int | None = None
+        self._last_snd_smeter_raw: int | None = None
+        self._snd_frames: int = 0
+        self._snd_bytes: int = 0
+        self._compression_enabled: bool = False
+        self._ar_ok_sent: bool = False
+        self._ws_tag_counts: dict[str, int] = {}
+        self._audio_queue_drop_last_log: float = 0.0
+        self._audio_queue_drop_suppressed: int = 0
 
     def _emit_event(self, name: str) -> None:
         try:
@@ -582,6 +596,8 @@ class KiwiSDRClient:
                 self.ws = await websocket_connect(
                     ws_url,
                     open_timeout=self.config.timeout,
+                    origin=f"http://{self.server.host}:{self.server.port}",
+                    user_agent_header="EchoFist",
                 )
                 self.connected = True
                 self._last_rx_monotonic = time.monotonic()
@@ -725,6 +741,30 @@ class KiwiSDRClient:
         """获取当前信号强度"""
         return self.signal_strength
 
+    def get_last_snd_sequence(self) -> int | None:
+        return self._last_snd_sequence
+
+    def get_last_snd_flags(self) -> int | None:
+        return self._last_snd_flags
+
+    def get_last_snd_smeter_raw(self) -> int | None:
+        return self._last_snd_smeter_raw
+
+    def get_snd_frames(self) -> int:
+        return int(self._snd_frames)
+
+    def get_snd_bytes(self) -> int:
+        return int(self._snd_bytes)
+
+    def get_seen_msg_keys(self) -> list[str]:
+        return sorted(self._msg_keys_seen)
+
+    def get_time_related_msg_params(self) -> dict[str, str]:
+        return dict(self._time_related_msg_params)
+
+    def get_ws_tag_counts(self) -> dict[str, int]:
+        return dict(self._ws_tag_counts)
+
     async def send_cw(self, text: str, wpm: int = 20) -> None:
         """发送 CW 信号（如果服务器支持）"""
         raise NotImplementedError(f"text={text} wpm={wpm}")
@@ -777,10 +817,12 @@ class KiwiSDRClient:
 
             tag = buf[0:3].decode("latin-1", errors="ignore")
             body = buf[3:]
+            self._ws_tag_counts[tag] = int(self._ws_tag_counts.get(tag, 0)) + 1
 
             if tag == "MSG":
                 body_text = body.decode("utf-8", errors="ignore")
                 params = self._parse_msg_body(body_text)
+                self._msg_keys_seen.update(params.keys())
                 if "badp" in params and params["badp"] != "0":
                     self.connected = False
                     badp = params["badp"]
@@ -797,27 +839,49 @@ class KiwiSDRClient:
                 return
             await asyncio.sleep(1.0)
 
+    async def _ensure_ready(self) -> None:
+        if self._ready_event.is_set():
+            return
+        if not self._ar_ok_sent:
+            return
+        if self.sample_rate_hz is None:
+            return
+        await self._send_text("SERVER DE CLIENT EchoFist SND")
+        await self._send_text(
+            f"SET mod={self.current_mode} "
+            f"low_cut={self._low_cut_hz} high_cut={self._high_cut_hz} "
+            f"freq={self._frequency_khz():.3f}"
+        )
+        await self._send_text(
+            "SET agc=1 hang=0 thresh=-100 slope=6 decay=500 manGain=49"
+        )
+        await self._send_text("SET compression=1")
+        self._compression_enabled = True
+        await self._send_text("SET squelch=0 max=0")
+        await self._send_text("SET unmute=1")
+        self._ready_event.set()
+
     async def _handle_msg(self, params: dict[str, str]) -> None:
-        if not self._ready_event.is_set() and "sample_rate" in params:
-            await self._send_text(
-                f"SET mod={self.current_mode} "
-                f"low_cut={self._low_cut_hz} high_cut={self._high_cut_hz} "
-                f"freq={self._frequency_khz():.3f}"
-            )
-            await self._send_text(
-                "SET agc=1 hang=0 thresh=-100 slope=6 decay=500 manGain=49"
-            )
-            await self._send_text("SET compression=1")
-            await self._send_text("SET squelch=0 max=0")
-            await self._send_text("SET unmute=1")
-            self._ready_event.set()
+        if "sample_rate" in params:
+            try:
+                self.sample_rate_hz = int(float(params["sample_rate"]))
+            except ValueError:
+                self.sample_rate_hz = None
+            await self._ensure_ready()
 
         if "audio_rate" in params:
-            await self._send_text(
-                "SET AR OK "
-                f"in={params['audio_rate']} "
-                f"out={self._requested_output_rate}"
-            )
+            try:
+                self.audio_rate_hz = int(float(params["audio_rate"]))
+            except ValueError:
+                self.audio_rate_hz = None
+            if not self._ready_event.is_set():
+                await self._send_text(
+                    "SET AR OK "
+                    f"in={params['audio_rate']} "
+                    f"out={self._requested_output_rate}"
+                )
+                self._ar_ok_sent = True
+                await self._ensure_ready()
 
         if "audio_adpcm_state" in params:
             parts = params["audio_adpcm_state"].split(",")
@@ -828,22 +892,43 @@ class KiwiSDRClient:
                     self._decoder.preset(idx, prev)
                 except ValueError:
                     return
+        for k, v in params.items():
+            key = str(k).lower()
+            if "gps" in key or "utc" in key or "time" in key or "timestamp" in key:
+                self._time_related_msg_params[str(k)] = str(v)
 
     async def _handle_snd(self, body: bytes) -> None:
         if len(body) < 7:
             return
-        flags = body[0]
-        sequence = int.from_bytes(body[1:5], "little", signed=False)
-        smeter = int.from_bytes(body[5:7], "big", signed=False)
-        self.signal_strength = 0.1 * float(smeter) - 127.0
+        self._snd_frames += 1
+        self._snd_bytes += len(body)
 
-        audio_data = body[7:]
-        if flags & _SND_FLAG_STEREO:
+        has_leading_space = body[0] == 0x20
+        if has_leading_space:
+            flags = 0
+            sequence = int.from_bytes(body[1:5], "little", signed=False)
+            smeter = int.from_bytes(body[5:7], "big", signed=False)
+            audio_data = body[7:]
+        else:
+            flags = int(body[0])
+            sequence = int.from_bytes(body[1:5], "little", signed=False)
+            smeter = int.from_bytes(body[5:7], "big", signed=False)
+            audio_data = body[7:]
+
+        self.signal_strength = 0.1 * float(smeter) - 127.0
+        self._last_snd_flags = int(flags)
+        self._last_snd_sequence = int(sequence)
+        self._last_snd_smeter_raw = int(smeter)
+
+        if not has_leading_space and (flags & _SND_FLAG_STEREO):
             if len(audio_data) < 10:
                 return
             audio_data = audio_data[10:]
 
-        if flags & _SND_FLAG_COMPRESSED:
+        compressed = (not has_leading_space and (flags & _SND_FLAG_COMPRESSED)) or (
+            has_leading_space and self._compression_enabled
+        )
+        if compressed:
             pcm = self._decoder.decode(audio_data)
         else:
             if len(audio_data) % 2 != 0:
@@ -862,7 +947,17 @@ class KiwiSDRClient:
         if self._audio_queue.full():
             try:
                 _ = self._audio_queue.get_nowait()
-                self.logger.warning("Audio queue full, dropping oldest sample")
+                now = time.monotonic()
+                if now - float(self._audio_queue_drop_last_log) >= 1.0:
+                    suppressed = int(self._audio_queue_drop_suppressed)
+                    suffix = f" (suppressed={suppressed})" if suppressed else ""
+                    self.logger.warning(
+                        f"Audio queue full, dropping oldest sample{suffix}"
+                    )
+                    self._audio_queue_drop_last_log = float(now)
+                    self._audio_queue_drop_suppressed = 0
+                else:
+                    self._audio_queue_drop_suppressed += 1
             except asyncio.QueueEmpty:
                 pass
         await self._audio_queue.put(samples)

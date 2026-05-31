@@ -69,3 +69,8 @@ coverage.xml
 
 # KiwiSDR cache
 kiwi_cache/
+
+# Generated recordings / experiment artifacts (local only)
+/recordings*/
+/decoded*.jsonl
+/sweep_results*.jsonl

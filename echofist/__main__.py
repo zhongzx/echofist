@@ -37,6 +37,11 @@ try:
     from echofist import __version__
     from echofist.config import load_config
     from echofist.core.audio_playback import AudioPlayer
+    from echofist.core.dxsummit import (
+        DxSummitError,
+        fetch_dxsummit_spots,
+        pick_frequency_candidates_mhz,
+    )
     from echofist.core.kiwi_client import (
         KiwiReachabilityResult,
         KiwiSDRClient,
@@ -51,7 +56,7 @@ try:
         fetch_public_kiwi_sources,
         parse_kiwi_public_text,
     )
-    from echofist.core.morse_decoder import MorseDecoder
+    from echofist.core.morse_decoder import GgMorseStreamDecoder, MorseDecoder
     from echofist.core.qso_state import QSOStateMachine
     from echofist.logger import setup_logger
     from echofist.ui.dashboard import Dashboard
@@ -974,7 +979,10 @@ async def monitor_mode(
     registry: KiwiSourceRegistry | None = None
     registry_candidates: list[str] = []
     if (with_registry and not interactive) or (learn and precheck):
-        registry = KiwiSourceRegistry()
+        try:
+            registry = KiwiSourceRegistry()
+        except Exception:
+            registry = None
     if with_registry and not interactive and registry is not None:
         registry_candidates = registry.pick_servers(target=registry_target)
 
@@ -1002,10 +1010,15 @@ async def monitor_mode(
         added = 0
         disabled = 0
         if learn and registry is not None:
-            added, disabled = registry.record_scans(
-                scan_results,
-                max_total=max_store,
-            )
+            try:
+                added, disabled = registry.record_scans(
+                    scan_results,
+                    max_total=max_store,
+                )
+            except Exception as e:
+                console.print(
+                    f"[dim]注册表写入失败，已跳过学习：{type(e).__name__}[/dim]"
+                )
         by_server: dict[str, KiwiReachabilityResult] = {
             r.server: r for r in scan_results
         }
@@ -1633,7 +1646,12 @@ async def listen_mode(
             fetch_status=precheck_fetch_status,
         )
         if learn and registry is not None:
-            registry.record_scans(scan_results, max_total=max_store)
+            try:
+                registry.record_scans(scan_results, max_total=max_store)
+            except Exception as e:
+                console.print(
+                    f"[dim]注册表写入失败，已跳过学习：{type(e).__name__}[/dim]"
+                )
 
         ok = []
         for r in scan_results:
@@ -1883,6 +1901,525 @@ async def listen_mode(
             border_style="green",
         )
     )
+
+
+async def dx_hotlisten_mode(
+    *,
+    servers: tuple[str, ...],
+    password: str,
+    ident_user: str | None,
+    bandwidth: int,
+    play_audio: bool,
+    audio_gain: float,
+    with_default_servers: bool,
+    with_registry: bool,
+    registry_target: int,
+    precheck_concurrency: int,
+    precheck_timeout: float,
+    precheck_verify_http: bool,
+    precheck_fetch_status: bool,
+    learn: bool,
+    max_store: int,
+    dx_call: str | None,
+    dx_call_strict: bool,
+    dx_call_relax_after: int,
+    band: str | None,
+    modes: str,
+    spots_limit: int,
+    poll_seconds: float,
+    print_spots: bool,
+    print_spots_interval: float,
+    max_freqs: int,
+    dwell_seconds: float,
+    total_seconds: float,
+    min_confidence: float,
+    save_hits: bool,
+    save_dir: str,
+    save_min_hits: int,
+    save_cooldown_seconds: float,
+    save_max_files: int,
+    auto_switch: bool,
+) -> None:
+    registry: KiwiSourceRegistry | None = None
+    candidates: list[str] = []
+    best: KiwiReachabilityResult | None = None
+    ok_servers: list[str] = []
+    try:
+        if with_registry or learn:
+            try:
+                registry = KiwiSourceRegistry()
+            except Exception:
+                registry = None
+        if with_registry and registry is not None:
+            candidates.extend(registry.pick_servers(target=registry_target))
+        if with_default_servers:
+            candidates.extend(_default_server_candidates())
+        candidates.extend(list(servers))
+
+        seen: set[str] = set()
+        server_candidates: list[str] = []
+        for s in candidates:
+            text = str(s).strip()
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            server_candidates.append(text)
+
+        if not server_candidates:
+            raise click.ClickException("没有可用的候选电台")
+
+        scan_results = await scan_kiwi_reachability(
+            server_candidates,
+            concurrency=precheck_concurrency,
+            timeout_seconds=precheck_timeout,
+            verify_http=precheck_verify_http,
+            fetch_status=precheck_fetch_status,
+        )
+        if learn and registry is not None:
+            try:
+                registry.record_scans(scan_results, max_total=max_store)
+            except Exception as e:
+                console.print(
+                    f"[dim]注册表写入失败，已跳过学习：{type(e).__name__}[/dim]"
+                )
+
+        ok = []
+        for r in scan_results:
+            if not r.tcp_ok:
+                continue
+            if (
+                precheck_fetch_status
+                and r.status_ok
+                and r.users is not None
+                and r.users_max is not None
+                and int(r.users) >= int(r.users_max)
+            ):
+                continue
+            ok.append(r)
+        if not ok:
+            ok = [r for r in scan_results if r.tcp_ok]
+        if not ok:
+            raise click.ClickException("候选电台全部不可达")
+
+        ok.sort(
+            key=lambda r: (
+                r.latency_ms is None,
+                float(r.latency_ms or 10_000.0),
+                r.server,
+            )
+        )
+        best = ok[0]
+        ok_servers = [r.server for r in ok]
+
+        users_text = "?"
+        if best.users is not None and best.users_max is not None:
+            users_text = f"{best.users}/{best.users_max}"
+        latency_text = "?"
+        if best.latency_ms is not None:
+            latency_text = f"{best.latency_ms:.1f}"
+        console.print(
+            Panel(
+                "\n".join(
+                    [
+                        f"候选数: {len(server_candidates)}",
+                        f"选择: {best.server}",
+                        f"延迟(ms): {latency_text}",
+                        f"用户数: {users_text}",
+                        "模式: CW",
+                        f"带宽: {bandwidth} Hz",
+                        f"DX Call: {str(dx_call).strip() if dx_call else '-'}",
+                        f"Band: {str(band).strip() if band else '-'}",
+                        f"Spot modes: {str(modes).strip()}",
+                        f"poll: {poll_seconds:.1f}s  max_freqs={int(max_freqs)}",
+                        f"dwell: {dwell_seconds:.1f}s  total: {total_seconds:.1f}s",
+                        f"min_conf: {min_confidence:.2f}",
+                        f"save_hits: {'是' if save_hits else '否'}",
+                        f"save_dir: {save_dir}",
+                        f"auto_switch: {'是' if auto_switch else '否'}",
+                        f"播放: {'是' if play_audio else '否'}",
+                    ]
+                ),
+                title="Hotlisten (DXSummit) 计划",
+                border_style="cyan",
+            )
+        )
+    finally:
+        if registry is not None:
+            registry.close()
+
+    if best is None:
+        raise click.ClickException("未能选择可用电台")
+    if not ok_servers:
+        ok_servers = [best.server]
+
+    sample_rate_in = int(load_config().morse_decoder.sample_rate)
+    player: AudioPlayer | None = None
+    client: KiwiSDRClient | None = None
+    current_server = best.server
+    server_index = 0
+    try:
+        server_fail_until: dict[str, float] = {}
+        server_cooldown_seconds = float(load_config().kiwi_sdr.server_cooldown_seconds)
+
+        async def connect_to_server(server: str) -> KiwiSDRClient:
+            c = KiwiSDRClient(server, password=password, ident_user=ident_user)
+            await c.connect()
+            await c.set_mode("cw")
+            await c.set_bandwidth(bandwidth)
+            await c.start_audio_stream()
+            return c
+
+        async def switch_server(*, reason: str) -> None:
+            nonlocal client, current_server, server_index
+            if not auto_switch:
+                return
+            n = len(ok_servers)
+            if n <= 1:
+                return
+            old = current_server
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                client = None
+            if player is not None:
+                player.clear()
+
+            server_fail_until[old] = time.monotonic() + server_cooldown_seconds
+            start_index = (server_index + 1) % n
+            last_error: str | None = None
+            for i in range(n):
+                idx = (start_index + i) % n
+                cand = ok_servers[idx]
+                if time.monotonic() < server_fail_until.get(cand, 0.0):
+                    continue
+                try:
+                    client = await connect_to_server(cand)
+                    current_server = cand
+                    server_index = idx
+                    console.print(
+                        f"[dim]server switch: {old} -> {cand} ({reason})[/dim]"
+                    )
+                    return
+                except Exception as e:
+                    last_error = str(e)
+                    server_fail_until[cand] = time.monotonic() + server_cooldown_seconds
+                    continue
+            console.print(
+                f"[dim]server switch failed ({reason}): {last_error or 'unknown'}[/dim]"
+            )
+
+        connected = False
+        for idx, cand in enumerate(ok_servers):
+            if time.monotonic() < server_fail_until.get(cand, 0.0):
+                continue
+            try:
+                client = await connect_to_server(cand)
+                current_server = cand
+                server_index = idx
+                connected = True
+                break
+            except Exception:
+                server_fail_until[cand] = time.monotonic() + server_cooldown_seconds
+                continue
+        if not connected or client is None:
+            raise click.ClickException("连接失败：没有可用的 KiwiSDR 电台")
+
+        if play_audio:
+            player = AudioPlayer(
+                input_rate=sample_rate_in,
+                gain=audio_gain,
+            )
+            player.start()
+
+        start = time.monotonic()
+        next_poll_at = 0.0
+        freq_queue: deque[int] = deque()
+        spot_by_hz: dict[int, Any] = {}
+        poll_errors = 0
+        empty_polls = 0
+        dx_call_text = str(dx_call).strip() if dx_call is not None else ""
+        effective_dx_call: str | None = dx_call_text or None
+        last_spots_print_at = 0.0
+        saved_count = 0
+        saved_until_by_hz: dict[int, float] = {}
+
+        while True:
+            now = time.monotonic()
+            if now - start >= float(total_seconds):
+                break
+
+            if (not freq_queue) or now >= float(next_poll_at):
+                try:
+                    spots = await fetch_dxsummit_spots(
+                        dx_call=effective_dx_call,
+                        band=band,
+                        modes=str(modes).strip(),
+                        limit=int(spots_limit),
+                        timeout_seconds=8.0,
+                        user_agent="EchoFist",
+                    )
+                    if bool(print_spots) and (
+                        time.monotonic() - float(last_spots_print_at)
+                    ) >= float(print_spots_interval):
+                        head = spots[: min(8, len(spots))]
+                        if head:
+                            console.print(
+                                f"[dim]dxsummit refresh: n={len(spots)} "
+                                f"dx={effective_dx_call or '-'} band={band or '-'} "
+                                f"modes={modes}[/dim]"
+                            )
+                            for s in head:
+                                info = str(getattr(s, "info", "") or "").strip()
+                                info = info[:60] + ("…" if len(info) > 60 else "")
+                                console.print(
+                                    f"[dim]- {s.utc_hhmm} {s.frequency_mhz:9.4f} "
+                                    f"{s.dx_call:>10} {info}[/dim]"
+                                )
+                        last_spots_print_at = time.monotonic()
+                    freqs_mhz = pick_frequency_candidates_mhz(
+                        spots,
+                        max_freqs=int(max_freqs),
+                    )
+                    if freqs_mhz:
+                        freq_queue.clear()
+                        spot_by_hz.clear()
+                        for s in spots:
+                            hz = int(round(float(s.frequency_mhz) * 1_000_000.0))
+                            if hz not in spot_by_hz:
+                                spot_by_hz[hz] = s
+                        for f_mhz in freqs_mhz:
+                            hz = int(round(float(f_mhz) * 1_000_000.0))
+                            freq_queue.append(int(hz))
+                    if not freq_queue:
+                        empty_polls += 1
+                        if (
+                            (not dx_call_strict)
+                            and effective_dx_call is not None
+                            and int(empty_polls) >= int(max(1, dx_call_relax_after))
+                        ):
+                            console.print(
+                                "[dim]dxsummit: 目标呼号暂无 spots，已自动放宽为全量热点[/dim]"
+                            )
+                            effective_dx_call = None
+                            empty_polls = 0
+                        console.print(
+                            f"[dim]dxsummit: 暂无可用 spots（dx={effective_dx_call or '-'} "
+                            f"band={band or '-'} modes={modes})[/dim]"
+                        )
+                    poll_errors = 0
+                except DxSummitError as e:
+                    poll_errors += 1
+                    console.print(f"[dim]dxsummit: {e}[/dim]")
+                except Exception as e:
+                    poll_errors += 1
+                    console.print(f"[dim]dxsummit: {type(e).__name__}: {e}[/dim]")
+
+                backoff = float(poll_seconds)
+                if poll_errors >= 3:
+                    backoff = max(backoff, 40.0)
+                next_poll_at = time.monotonic() + backoff
+
+                if not freq_queue:
+                    if client is not None:
+                        client.drain_audio_chunks(max_chunks=256)
+                    await asyncio.sleep(0.8)
+                    continue
+
+            tuned_hz = int(freq_queue.popleft())
+            tuned_mhz = float(tuned_hz) / 1_000_000.0
+            try:
+                if client is None or not client.connected:
+                    await switch_server(reason="disconnected")
+                    if client is None or not client.connected:
+                        await asyncio.sleep(0.4)
+                        continue
+                await client.set_frequency(float(tuned_mhz))
+                if player is not None:
+                    player.clear()
+            except Exception as e:
+                console.print(f"[dim]tune failed: {tuned_mhz:.6f} ({e})[/dim]")
+                await switch_server(reason="tune failed")
+                await asyncio.sleep(0.2)
+                continue
+
+            warm_until = time.monotonic() + 0.45
+            while time.monotonic() < warm_until:
+                if client is None:
+                    break
+                _ = await client.get_audio_chunk(timeout_seconds=0.05)
+                await asyncio.sleep(0)
+
+            dwell_start = time.monotonic()
+            dwell_deadline = dwell_start + float(dwell_seconds)
+            chunks = 0
+            timeouts = 0
+            decoded_hits = 0
+            max_conf = 0.0
+            pieces: list[str] = []
+            record_chunks: list[np.ndarray] = []
+            decoder = GgMorseStreamDecoder(
+                sample_rate_in=sample_rate_in,
+                history_s=3.0,
+                wpm_min=12,
+                wpm_max=40,
+                coarse_wpm_step=5,
+                min_on_dits=0.4,
+                min_off_dits=0.25,
+                emit_cost_gate=0.35,
+                full_search_period_frames=4,
+                tracking_level_delta=10,
+            )
+
+            while (
+                time.monotonic() < dwell_deadline
+                and time.monotonic() - start < float(total_seconds)
+            ):
+                if client is None:
+                    break
+                if not client.connected:
+                    await switch_server(reason="disconnected")
+                    break
+                audio_data = await client.get_audio_chunk(timeout_seconds=0.5)
+                if audio_data is None:
+                    timeouts += 1
+                    if not client.connected:
+                        await switch_server(reason="disconnected")
+                        break
+                    if client.get_last_audio_age_seconds() >= 12.0:
+                        await switch_server(reason="audio stalled")
+                        break
+                    await asyncio.sleep(0.01)
+                    continue
+
+                drained = client.drain_audio_chunks(max_chunks=64)
+                if drained:
+                    drained.insert(0, audio_data)
+                    audio_data = drained[-1]
+                else:
+                    drained = [audio_data]
+
+                if player is not None:
+                    for chunk in drained:
+                        player.feed(chunk)
+
+                if save_hits:
+                    record_chunks.extend(drained)
+
+                chunks += len(drained)
+                for chunk in drained:
+                    res = decoder.feed(chunk)
+                    if str(res.text).strip():
+                        pieces.append(str(res.text))
+                        max_conf = max(float(max_conf), float(res.confidence))
+                    if str(res.text).strip() and float(res.confidence) >= float(
+                        min_confidence
+                    ):
+                        decoded_hits += 1
+
+                await asyncio.sleep(0)
+
+            tail = decoder.flush(tail_s=0.6)
+            if str(tail.text).strip():
+                pieces.append(str(tail.text))
+                max_conf = max(float(max_conf), float(tail.confidence))
+                if float(tail.confidence) >= float(min_confidence):
+                    decoded_hits += 1
+
+            spot = spot_by_hz.get(tuned_hz)
+            spot_prefix = "-"
+            spot_info = "-"
+            spot_time = "-"
+            if spot is not None:
+                spot_time = str(getattr(spot, "utc_hhmm", "-") or "-")
+                spot_prefix = str(getattr(spot, "dx_call", "-") or "-")
+                raw_info = str(getattr(spot, "info", "-") or "-").strip()
+                spot_info = raw_info[:48] + ("…" if len(raw_info) > 48 else "")
+
+            text = " ".join(" ".join(pieces).split())
+            text_snip = text[:80] + ("…" if len(text) > 80 else "")
+            elapsed = time.monotonic() - start
+            console.print(
+                f"[{elapsed:6.1f}s] {spot_time} "
+                f"{tuned_mhz:9.6f}MHz "
+                f"server={current_server} "
+                f"dx={spot_prefix:>10} "
+                f"hits={decoded_hits:>3} "
+                f"conf={max_conf:>4.2f} "
+                f"chunks={chunks:>4} "
+                f"to={timeouts:>2} "
+                f"info={spot_info} "
+                f"text={text_snip}"
+            )
+
+            if (
+                save_hits
+                and saved_count < int(save_max_files)
+                and decoded_hits >= int(save_min_hits)
+                and max_conf >= float(min_confidence)
+                and record_chunks
+            ):
+                now = time.monotonic()
+                if now >= float(saved_until_by_hz.get(tuned_hz, 0.0)):
+                    import datetime
+                    import json
+                    from pathlib import Path
+
+                    from echofist.core.audio_io import write_wav_pcm16_mono
+
+                    safe_server = current_server.replace(":", "_").replace("/", "_")
+                    safe_dx = str(spot_prefix).strip().replace("/", "_") or "-"
+                    out_dir = Path(str(save_dir))
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    ts = datetime.datetime.now(datetime.timezone.utc).strftime(
+                        "%Y%m%dT%H%M%SZ"
+                    )
+                    out_name = (
+                        f"hotlisten_{ts}_{safe_server}_{tuned_mhz:0.6f}MHz_"
+                        f"dx_{safe_dx}.wav"
+                    )
+                    samples = np.concatenate(record_chunks).astype(
+                        np.float32,
+                        copy=False,
+                    )
+                    wav_path = write_wav_pcm16_mono(
+                        out_dir / out_name,
+                        samples=samples,
+                        sample_rate=int(sample_rate_in),
+                    )
+                    meta = {
+                        "ts_utc": ts,
+                        "server": current_server,
+                        "frequency_mhz": float(tuned_mhz),
+                        "dx": spot_prefix,
+                        "info": spot_info,
+                        "hits": int(decoded_hits),
+                        "max_conf": float(max_conf),
+                        "chunks": int(chunks),
+                        "timeouts": int(timeouts),
+                        "text": text,
+                        "wav": str(wav_path),
+                    }
+                    with (out_dir / "hotlisten_hits.jsonl").open(
+                        "a", encoding="utf-8"
+                    ) as f:
+                        f.write(json.dumps(meta, ensure_ascii=False) + "\n")
+                    saved_count += 1
+                    saved_until_by_hz[tuned_hz] = now + float(save_cooldown_seconds)
+                    console.print(f"[dim]saved: {wav_path}[/dim]")
+                    if saved_count >= int(save_max_files):
+                        console.print("[dim]已保存达到上限，结束本次 hotlisten[/dim]")
+                        break
+
+    finally:
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        if player is not None:
+            player.stop()
 
 
 async def qso_mode(
@@ -2271,6 +2808,520 @@ def listen(
             max_store=max_store,
         )
     )
+
+
+@cli.command("hotlisten")
+@click.option(
+    "--server",
+    "-s",
+    multiple=True,
+    default=(),
+    help="KiwiSDR服务器地址（可重复多次，按顺序作为候选）",
+)
+@click.option("--password", "-p", default="", help="服务器密码（如有）")
+@click.option("--user", "-u", default=None, help="显示在服务器上的用户标识")
+@click.option(
+    "--bandwidth", "-b", type=int, default=500, show_default=True, help="带宽 (Hz)"
+)
+@click.option(
+    "--play-audio/--no-play-audio",
+    default=True,
+    show_default=True,
+    help="是否播放接收到的音频到默认输出设备",
+)
+@click.option(
+    "--audio-gain",
+    type=float,
+    default=0.4,
+    show_default=True,
+    help="播放音量增益 (0-2)",
+)
+@click.option(
+    "--with-default-servers/--no-default-servers",
+    default=True,
+    help="是否附加内置候选服务器列表",
+)
+@click.option(
+    "--with-registry/--no-with-registry",
+    default=True,
+    help="是否附加本地注册表中的候选源",
+)
+@click.option(
+    "--registry-target",
+    type=click.IntRange(1, 200),
+    default=50,
+    show_default=True,
+    help="从注册表挑选的目标数量",
+)
+@click.option(
+    "--precheck-concurrency",
+    type=click.IntRange(1, 10),
+    default=5,
+    show_default=True,
+    help="预检并发量（推荐 5，上限 10）",
+)
+@click.option(
+    "--precheck-timeout",
+    type=float,
+    default=1.2,
+    show_default=True,
+    help="预检单个目标超时（秒）",
+)
+@click.option(
+    "--precheck-verify-http/--no-precheck-verify-http",
+    default=True,
+    help="预检时是否请求 /VER",
+)
+@click.option(
+    "--precheck-fetch-status/--no-precheck-fetch-status",
+    default=True,
+    help="预检时是否请求 /status 并跳过满员电台",
+)
+@click.option(
+    "--learn/--no-learn",
+    default=True,
+    help="是否把预检结果写入本地注册表（用于增量积累与淘汰）",
+)
+@click.option(
+    "--max-store",
+    type=click.IntRange(50, 1000),
+    default=1000,
+    show_default=True,
+    help="注册表总量上限",
+)
+@click.option("--dx-call", type=str, default=None, help="仅跟踪指定 DX 呼号（可选）")
+@click.option(
+    "--dx-call-strict/--no-dx-call-strict",
+    default=False,
+    show_default=True,
+    help="是否严格只看指定呼号（否则将自动放宽为全量热点）",
+)
+@click.option(
+    "--dx-call-relax-after",
+    type=click.IntRange(1, 20),
+    default=3,
+    show_default=True,
+    help="指定 dx-call 时，连续多少次空结果后自动放宽",
+)
+@click.option(
+    "--band",
+    type=click.Choice(["40m", "20m", "17m", "15m", "12m", "10m"]),
+    default=None,
+    help="频段预设（可选）",
+)
+@click.option(
+    "--modes",
+    type=str,
+    default="CW",
+    show_default=True,
+    help="DXSummit include_modes 参数（例如 CW 或 CW,RTTY）",
+)
+@click.option(
+    "--spots-limit",
+    type=click.IntRange(1, 100),
+    default=30,
+    show_default=True,
+    help="每次拉取的 spots 数量上限",
+)
+@click.option(
+    "--poll-seconds",
+    type=float,
+    default=20.0,
+    show_default=True,
+    help="拉取 spots 的周期（秒）",
+)
+@click.option(
+    "--print-spots/--no-print-spots",
+    default=True,
+    show_default=True,
+    help="是否打印每次刷新获得的 spots 概览",
+)
+@click.option(
+    "--print-spots-interval",
+    type=float,
+    default=60.0,
+    show_default=True,
+    help="打印 spots 概览的最小间隔（秒）",
+)
+@click.option(
+    "--max-freqs",
+    type=click.IntRange(1, 30),
+    default=10,
+    show_default=True,
+    help="每轮最多尝试的频点数",
+)
+@click.option(
+    "--dwell-seconds",
+    type=float,
+    default=12.0,
+    show_default=True,
+    help="每个频点停留时长（秒）",
+)
+@click.option(
+    "--total-seconds",
+    type=float,
+    default=180.0,
+    show_default=True,
+    help="总运行时长（秒）",
+)
+# 复盘抓样本默认策略：稳定优先（宁可漏、不可假）。提高置信度阈值，命中即落盘 WAV+JSONL；
+# 默认最多抓 3 条样本就结束，便于交付给 CW 解码组做离线复盘（流解码 vs 静态解码对比）。
+#
+# DX Summit 交付复盘（gg 静态 / cost gate=0.35，2026-06-01）：
+# - ..._21.019200MHz_dx_OM5R.wav：Pitch≈531Hz，WPM≈34.8，Cost=0.01，
+#   Text=TEST CQ NS0R TEST
+# - ..._14.012800MHz_dx_W2RQ.wav：Pitch≈594Hz，WPM≈32.8，Cost=0.17，
+#   Text=G E ETU R5A?（仍有误码）
+# - ..._28.004000MHz_dx_HB9CVQ.wav：Cost=0.41（>0.35），判定不稳定，输出为空
+#
+# 旧 MorseDecoder（包络+阈值）在短 chunk + 干扰下易把噪声切成最短字符（E/I/T）；
+# 当前主流程流解码已切换为 gg 流式（GgMorseStreamDecoder，cost<=0.35 才出字），
+# 请用同一 server/freq 做流式对比验证（OM5R 预期可稳定出现 TEST CQ NS0R TEST）。
+#
+# 注意：在线流式仍可能出现“人耳清晰但输出不理想/偶发误码”的情况（例如 W2RQ），
+# 这通常与频偏、带宽、AGC/压缩、干扰与 chunk 边界相关；需要后续进一步研究与调参，
+# 暂不在本分支继续扩展，先以“可复盘/可对比/可观测”的闭环收口。
+@click.option(
+    "--min-confidence",
+    type=float,
+    default=0.9,
+    show_default=True,
+    help="认为是有效解码的最小置信度阈值",
+)
+@click.option(
+    "--save-hits/--no-save-hits",
+    default=True,
+    show_default=True,
+    help="当检测到有效解码(hits)时保存 wav 与 jsonl 记录（用于离线回放与调参）",
+)
+@click.option(
+    "--save-dir",
+    type=str,
+    default="recordings_hotlisten",
+    show_default=True,
+    help="命中保存目录",
+)
+@click.option(
+    "--save-min-hits",
+    type=click.IntRange(1, 999),
+    default=3,
+    show_default=True,
+    help="触发保存的最小 hits（减少噪声误触发）",
+)
+@click.option(
+    "--save-cooldown-seconds",
+    type=float,
+    default=90.0,
+    show_default=True,
+    help="同一频点两次保存之间的冷却时间（秒）",
+)
+@click.option(
+    "--save-max-files",
+    type=click.IntRange(1, 999),
+    default=3,
+    show_default=True,
+    help="本次运行最多保存多少条 wav（防止刷盘）",
+)
+@click.option(
+    "--auto-switch/--no-auto-switch",
+    default=True,
+    show_default=True,
+    help="当前共享电台异常/无音频时是否自动切换到其他候选源",
+)
+def hotlisten(
+    server: tuple[str, ...],
+    password: str,
+    user: str | None,
+    bandwidth: int,
+    play_audio: bool,
+    audio_gain: float,
+    with_default_servers: bool,
+    with_registry: bool,
+    registry_target: int,
+    precheck_concurrency: int,
+    precheck_timeout: float,
+    precheck_verify_http: bool,
+    precheck_fetch_status: bool,
+    learn: bool,
+    max_store: int,
+    dx_call: str | None,
+    dx_call_strict: bool,
+    dx_call_relax_after: int,
+    band: str | None,
+    modes: str,
+    spots_limit: int,
+    poll_seconds: float,
+    print_spots: bool,
+    print_spots_interval: float,
+    max_freqs: int,
+    dwell_seconds: float,
+    total_seconds: float,
+    min_confidence: float,
+    save_hits: bool,
+    save_dir: str,
+    save_min_hits: int,
+    save_cooldown_seconds: float,
+    save_max_files: int,
+    auto_switch: bool,
+) -> None:
+    """DXSummit 热点导航式监听：按 spots 频点轮询并实时 CW 解码（稳定优先）"""
+    print_banner()
+    asyncio.run(
+        dx_hotlisten_mode(
+            servers=server,
+            password=password,
+            ident_user=user,
+            bandwidth=int(bandwidth),
+            play_audio=bool(play_audio),
+            audio_gain=float(audio_gain),
+            with_default_servers=bool(with_default_servers),
+            with_registry=bool(with_registry),
+            registry_target=int(registry_target),
+            precheck_concurrency=int(precheck_concurrency),
+            precheck_timeout=float(precheck_timeout),
+            precheck_verify_http=bool(precheck_verify_http),
+            precheck_fetch_status=bool(precheck_fetch_status),
+            learn=bool(learn),
+            max_store=int(max_store),
+            dx_call=dx_call,
+            dx_call_strict=bool(dx_call_strict),
+            dx_call_relax_after=int(dx_call_relax_after),
+            band=band,
+            modes=str(modes),
+            spots_limit=int(spots_limit),
+            poll_seconds=float(poll_seconds),
+            print_spots=bool(print_spots),
+            print_spots_interval=float(print_spots_interval),
+            max_freqs=int(max_freqs),
+            dwell_seconds=float(dwell_seconds),
+            total_seconds=float(total_seconds),
+            min_confidence=float(min_confidence),
+            save_hits=bool(save_hits),
+            save_dir=str(save_dir),
+            save_min_hits=int(save_min_hits),
+            save_cooldown_seconds=float(save_cooldown_seconds),
+            save_max_files=int(save_max_files),
+            auto_switch=bool(auto_switch),
+        )
+    )
+
+
+@cli.command("replay-hits")
+@click.option(
+    "--jsonl",
+    type=click.Path(exists=True, dir_okay=False, path_type=str),
+    default="recordings_hotlisten/hotlisten_hits.jsonl",
+    show_default=True,
+    help="hotlisten 命中记录（JSONL，字段含 wav 路径）",
+)
+@click.option(
+    "--wav",
+    "wavs",
+    multiple=True,
+    default=(),
+    help="直接指定 wav 路径（可重复；指定后将忽略 --jsonl）",
+)
+@click.option(
+    "--limit",
+    type=click.IntRange(1, 999),
+    default=3,
+    show_default=True,
+    help="最多复跑多少条 wav（用于快速对比验证）",
+)
+@click.option(
+    "--chunk-ms",
+    type=float,
+    default=40.0,
+    show_default=True,
+    help="模拟流式输入的 chunk 大小（毫秒）",
+)
+@click.option(
+    "--realtime/--no-realtime",
+    default=False,
+    show_default=True,
+    help="是否按真实时间 sleep，模拟实时流式（默认快速跑完）",
+)
+@click.option(
+    "--play-audio/--no-play-audio",
+    default=False,
+    show_default=True,
+    help="是否播放 wav 音频（更贴近在线听感；建议同时开启 --realtime）",
+)
+@click.option(
+    "--audio-gain",
+    type=float,
+    default=0.4,
+    show_default=True,
+    help="播放音量增益 (0-2)",
+)
+@click.option(
+    "--max-cost",
+    type=float,
+    default=0.35,
+    show_default=True,
+    help="gg 输出 gate：cost <= max_cost 才出字（稳定优先）",
+)
+@click.option(
+    "--trace/--no-trace",
+    default=False,
+    show_default=True,
+    help="是否打印每次 chunk 的解码输出（用于对比流式行为；可能较刷屏）",
+)
+def replay_hits(
+    jsonl: str,
+    wavs: tuple[str, ...],
+    limit: int,
+    chunk_ms: float,
+    realtime: bool,
+    play_audio: bool,
+    audio_gain: float,
+    max_cost: float,
+    trace: bool,
+) -> None:
+    """用“流式喂入”的方式复跑保存下来的 WAV（尽可能模拟在线 chunk 行为）。"""
+    import json
+    import math
+
+    from echofist.core.audio_io import read_wav_pcm16_mono
+    from echofist.core.morse_decoder import GgMorseStreamDecoder
+
+    print_banner()
+
+    wav_paths: list[str] = []
+    if wavs:
+        wav_paths = [str(x) for x in wavs if str(x).strip()]
+    else:
+        raw = Path(str(jsonl)).read_text(encoding="utf-8")
+        for line in raw.splitlines():
+            text = str(line).strip()
+            if not text:
+                continue
+            obj = json.loads(text)
+            wav_path = str(obj.get("wav", "")).strip()
+            if wav_path:
+                wav_paths.append(wav_path)
+
+    if not wav_paths:
+        raise click.ClickException("没有找到任何 wav 条目（请检查 --jsonl 或 --wav）")
+
+    lim = int(limit)
+    wav_paths = wav_paths[:lim]
+
+    for wav_path in wav_paths:
+        sr, samples = read_wav_pcm16_mono(wav_path)
+        sr_i = int(sr)
+        if sr_i <= 0:
+            raise click.ClickException(f"无效采样率: {sr}")
+        if samples.size == 0:
+            console.print(f"[dim]skip empty wav: {wav_path}[/dim]")
+            continue
+
+        chunk_n = int(round(float(chunk_ms) / 1000.0 * float(sr_i)))
+        chunk_n = max(1, int(chunk_n))
+
+        player: AudioPlayer | None = None
+        if play_audio:
+            realtime = True
+            player = AudioPlayer(
+                input_rate=sr_i,
+                gain=float(audio_gain),
+            )
+            player.start()
+
+        decoder = GgMorseStreamDecoder(
+            sample_rate_in=sr_i,
+            history_s=3.0,
+            wpm_min=12,
+            wpm_max=40,
+            coarse_wpm_step=5,
+            min_on_dits=0.4,
+            min_off_dits=0.25,
+            emit_cost_gate=float(max_cost),
+            full_search_period_frames=4,
+            tracking_level_delta=10,
+        )
+
+        pieces: list[str] = []
+        last_print_at = -1.0
+        last_cost = math.nan
+        last_pitch = math.nan
+        last_wpm = math.nan
+        for i in range(0, int(samples.size), int(chunk_n)):
+            chunk = samples[i : i + int(chunk_n)]
+            if chunk.size == 0:
+                break
+            if player is not None:
+                player.feed(chunk)
+
+            res = decoder.feed(chunk)
+            if str(res.text).strip():
+                pieces.append(str(res.text))
+
+            if trace:
+                now_s = float(i) / float(sr_i)
+                cost = float(res.cost)
+                pitch = float(res.pitch_hz)
+                wpm = float(res.speed_wpm)
+                changed = (
+                    (not math.isfinite(last_cost))
+                    or abs(cost - float(last_cost)) >= 0.05
+                    or abs(pitch - float(last_pitch)) >= 20.0
+                    or abs(wpm - float(last_wpm)) >= 2.0
+                )
+                should_print = (
+                    bool(str(res.text).strip())
+                    or changed
+                    or (
+                        (not math.isfinite(last_print_at))
+                        or (now_s - last_print_at) >= 1.0
+                    )
+                )
+                if should_print:
+                    last_print_at = now_s
+                    console.print(
+                        f"[dim]t={now_s:6.2f}s pitch={pitch:6.1f}Hz "
+                        f"wpm={wpm:5.1f} cost={cost:4.2f} "
+                        f"text={str(res.text).strip() or '-'}[/dim]"
+                    )
+                last_cost = cost
+                last_pitch = pitch
+                last_wpm = wpm
+
+            if realtime:
+                time.sleep(float(chunk.size) / float(sr_i))
+
+        if player is not None:
+            player.stop()
+
+        tail = decoder.flush(tail_s=0.6)
+        if str(tail.text).strip():
+            pieces.append(str(tail.text))
+
+        text = "".join(pieces)
+        collapsed = " ".join(str(text).strip().split())
+
+        last = decoder.get_last_good() or tail
+        cost = float(last.cost)
+        ok = bool(collapsed) and cost <= float(max_cost)
+        final_text = collapsed if ok else ""
+        console.print(
+            Panel(
+                "\n".join(
+                    [
+                        f"wav: {wav_path}",
+                        f"sample_rate: {sr_i}",
+                        f"chunk_ms: {float(chunk_ms):.1f}  chunk_n: {int(chunk_n)}",
+                        f"max_cost: {float(max_cost):.2f}",
+                        f"last pitch≈{float(last.pitch_hz):.1f}Hz  "
+                        f"wpm≈{float(last.speed_wpm):.1f}  "
+                        f"cost={float(cost):.2f}",
+                        f"text: {final_text or '-'}",
+                    ]
+                ),
+                title="Replay Hits (stream-like)",
+                border_style="cyan",
+            )
+        )
 
 
 @cli.command()
@@ -2703,7 +3754,10 @@ def scan(
     registry: KiwiSourceRegistry | None = None
     try:
         if with_registry or learn:
-            registry = KiwiSourceRegistry()
+            try:
+                registry = KiwiSourceRegistry()
+            except Exception:
+                registry = None
         if with_registry and registry is not None:
             for s in registry.pick_servers(target=registry_target):
                 if s and s not in targets:
@@ -2722,14 +3776,19 @@ def scan(
             )
         )
         if learn and registry is not None:
-            added, disabled = registry.record_scans(results, max_total=max_store)
-            console.print(
-                Panel(
-                    f"新增：{added}\n本次禁用：{disabled}",
-                    title="学习完成",
-                    border_style="green",
+            try:
+                added, disabled = registry.record_scans(results, max_total=max_store)
+                console.print(
+                    Panel(
+                        f"新增：{added}\n本次禁用：{disabled}",
+                        title="学习完成",
+                        border_style="green",
+                    )
                 )
-            )
+            except Exception as e:
+                console.print(
+                    f"[dim]注册表写入失败，已跳过学习：{type(e).__name__}[/dim]"
+                )
     finally:
         if registry is not None:
             registry.close()
@@ -2979,6 +4038,267 @@ def auto(freq_range: str, contest: bool) -> None:
     console.print("[yellow]全自动模式正在开发中...[/yellow]")
     console.print(f"频率范围: [cyan]{freq_range}[/cyan]")
     console.print(f"比赛模式: [green]{'是' if contest else '否'}[/green]")
+
+
+@cli.command("decode-wavs")
+@click.option(
+    "--dir",
+    "directory",
+    type=click.Path(exists=True, file_okay=False, dir_okay=True, path_type=str),
+    required=True,
+    help="包含 WAV 文件的目录",
+)
+@click.option(
+    "--glob",
+    "glob_pattern",
+    default="*.wav",
+    show_default=True,
+    help="文件匹配模式（glob）",
+)
+@click.option(
+    "--limit",
+    type=click.IntRange(0, 2000),
+    default=0,
+    show_default=True,
+    help="最多处理的文件数（0 表示不限制）",
+)
+@click.option(
+    "--min-seconds",
+    type=float,
+    default=20.0,
+    show_default=True,
+    help="忽略时长小于该值的短音频（秒）",
+)
+@click.option(
+    "--backend",
+    type=click.Choice(["gg"], case_sensitive=False),
+    default="gg",
+    show_default=True,
+    help="解码后端：gg=ggmorse 风格复刻（4k+STFFT+滑动能量+cost）",
+)
+@click.option(
+    "--gg-max-cost",
+    type=float,
+    default=0.35,
+    show_default=True,
+    help="gg：最大允许 cost（超过则认为不稳定并丢弃输出）",
+)
+@click.option(
+    "--gg-wpm-min",
+    type=int,
+    default=12,
+    show_default=True,
+    help="gg：扫描最小 WPM",
+)
+@click.option(
+    "--gg-wpm-max",
+    type=int,
+    default=40,
+    show_default=True,
+    help="gg：扫描最大 WPM",
+)
+@click.option(
+    "--gg-history-s",
+    type=float,
+    default=3.0,
+    show_default=True,
+    help="gg：分析窗口长度（秒）",
+)
+@click.option(
+    "--gg-coarse-wpm-step",
+    type=int,
+    default=5,
+    show_default=True,
+    help="gg：粗扫 WPM 步长（5 更精细但更耗 CPU；10 更快）",
+)
+@click.option(
+    "--gg-min-on-dits",
+    type=float,
+    default=0.4,
+    show_default=True,
+    help="gg：最小 on 时长（dit 倍数），低于此值视为毛刺噪声",
+)
+@click.option(
+    "--gg-min-off-dits",
+    type=float,
+    default=0.25,
+    show_default=True,
+    help="gg：最小 off 时长（dit 倍数），低于此值会触发缝合",
+)
+@click.option(
+    "--gg-full-search-period-frames",
+    type=int,
+    default=4,
+    show_default=True,
+    help="gg：每隔多少帧做一次全量搜索（越大越省 CPU，但跟踪恢复慢）",
+)
+@click.option(
+    "--gg-tracking-level-delta",
+    type=int,
+    default=10,
+    show_default=True,
+    help="gg：跟踪模式下 level 搜索半径（best_level±delta）",
+)
+@click.option(
+    "--out",
+    "out_jsonl",
+    type=click.Path(dir_okay=False, path_type=str),
+    default=None,
+    help="可选：输出 jsonl 明细到指定路径",
+)
+def decode_wavs(
+    directory: str,
+    glob_pattern: str,
+    limit: int,
+    min_seconds: float,
+    backend: str,
+    gg_max_cost: float,
+    gg_wpm_min: int,
+    gg_wpm_max: int,
+    gg_history_s: float,
+    gg_coarse_wpm_step: int,
+    gg_min_on_dits: float,
+    gg_min_off_dits: float,
+    gg_full_search_period_frames: int,
+    gg_tracking_level_delta: int,
+    out_jsonl: str | None,
+) -> None:
+    import json
+    import wave
+    from pathlib import Path
+
+    import numpy as np
+    from rich.table import Table
+
+    from echofist.core.morse_decoder import gg_decode_mono
+
+    if str(backend).lower() != "gg":
+        raise click.ClickException(f"不支持的 backend: {backend}")
+
+    base = Path(directory)
+    paths = sorted(base.glob(glob_pattern))
+    wavs = [p for p in paths if p.is_file() and p.suffix.lower() == ".wav"]
+    if limit > 0:
+        wavs = wavs[: int(limit)]
+    if not wavs:
+        raise click.ClickException("未找到任何 WAV 文件")
+
+    def read_wav_pcm16_mono(path: Path) -> tuple[int, np.ndarray]:
+        with wave.open(str(path), "rb") as wf:
+            sr = int(wf.getframerate())
+            ch = int(wf.getnchannels())
+            sw = int(wf.getsampwidth())
+            n = int(wf.getnframes())
+            raw = wf.readframes(n)
+        if sr <= 0:
+            raise click.ClickException(f"{path}: invalid sample rate")
+        if sw != 2:
+            raise click.ClickException(f"{path}: only 16-bit PCM supported")
+        x = np.frombuffer(raw, dtype=np.int16)
+        if ch > 1:
+            x = x.reshape(-1, ch).mean(axis=1)
+        y = (x.astype(np.float32) / 32768.0).astype(np.float32, copy=False)
+        return sr, y
+
+    table = Table(title="离线解码（WAV）")
+    table.add_column("File", overflow="fold")
+    table.add_column("Sec", justify="right", no_wrap=True)
+    table.add_column("Hits", justify="right", no_wrap=True)
+    table.add_column("MaxConf", justify="right", no_wrap=True)
+    table.add_column("Pitch", justify="right", no_wrap=True)
+    table.add_column("WPM", justify="right", no_wrap=True)
+    table.add_column("Cost", justify="right", no_wrap=True)
+    table.add_column("Text", overflow="fold")
+
+    out_fp = None
+    if out_jsonl is not None and str(out_jsonl).strip():
+        out_path = Path(str(out_jsonl).strip())
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_fp = out_path.open("w", encoding="utf-8")
+
+    total_hits = 0
+    skipped_short = 0
+    try:
+        for p in wavs:
+            sr, x = read_wav_pcm16_mono(p)
+            seconds = float(x.size) / float(sr)
+            if float(seconds) < float(min_seconds):
+                skipped_short += 1
+                continue
+
+            res = gg_decode_mono(
+                x,
+                sample_rate=int(sr),
+                history_s=float(gg_history_s),
+                wpm_min=int(gg_wpm_min),
+                wpm_max=int(gg_wpm_max),
+                coarse_wpm_step=int(gg_coarse_wpm_step),
+                min_on_dits=float(gg_min_on_dits),
+                min_off_dits=float(gg_min_off_dits),
+                emit_cost_gate=float(gg_max_cost),
+                full_search_period_frames=int(gg_full_search_period_frames),
+                tracking_level_delta=int(gg_tracking_level_delta),
+            )
+            conf = float(res.confidence)
+            cost = float(res.cost)
+            ok = bool(res.text) and cost <= float(gg_max_cost)
+            text = str(res.text).strip() if ok else ""
+            hits = int(sum(1 for ch in text if str(ch).isalnum())) if ok else 0
+            total_hits += int(hits)
+
+            text_snip = text[:120] + ("…" if len(text) > 120 else "")
+            table.add_row(
+                str(p.name),
+                f"{seconds:.1f}",
+                str(int(hits)),
+                f"{conf:.2f}",
+                f"{float(res.pitch_hz):.0f}" if float(res.pitch_hz) > 0.0 else "0",
+                f"{float(res.speed_wpm):.1f}" if float(res.speed_wpm) > 0.0 else "0.0",
+                f"{float(cost):.2f}" if float(cost) > 0.0 else "0.00",
+                text_snip,
+            )
+
+            if out_fp is not None:
+                rec = {
+                    "file": str(p),
+                    "sample_rate": int(sr),
+                    "seconds": float(seconds),
+                    "hits": int(hits),
+                    "max_conf": float(conf),
+                    "backend": "gg",
+                    "pitch_hz": float(res.pitch_hz),
+                    "speed_wpm": float(res.speed_wpm),
+                    "cost": float(cost),
+                    "gg_history_s": float(gg_history_s),
+                    "gg_wpm_min": int(gg_wpm_min),
+                    "gg_wpm_max": int(gg_wpm_max),
+                    "gg_coarse_wpm_step": int(gg_coarse_wpm_step),
+                    "gg_min_on_dits": float(gg_min_on_dits),
+                    "gg_min_off_dits": float(gg_min_off_dits),
+                    "gg_full_search_period_frames": int(gg_full_search_period_frames),
+                    "gg_tracking_level_delta": int(gg_tracking_level_delta),
+                    "gg_max_cost": float(gg_max_cost),
+                    "text": text,
+                }
+                out_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    finally:
+        if out_fp is not None:
+            out_fp.close()
+
+    print_banner()
+    console.print(table)
+    console.print(
+        Panel(
+            "\n".join(
+                [
+                    f"文件数: {len(wavs)}",
+                    f"跳过短音频(<{float(min_seconds):.1f}s): {skipped_short}",
+                    f"总 hits: {total_hits}",
+                ]
+            ),
+            title="汇总",
+        )
+    )
 
 
 def main() -> None:
