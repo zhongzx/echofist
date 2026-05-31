@@ -56,7 +56,7 @@ try:
         fetch_public_kiwi_sources,
         parse_kiwi_public_text,
     )
-    from echofist.core.morse_decoder import MorseDecoder
+    from echofist.core.morse_decoder import GgMorseStreamDecoder, MorseDecoder
     from echofist.core.qso_state import QSOStateMachine
     from echofist.logger import setup_logger
     from echofist.ui.dashboard import Dashboard
@@ -2052,7 +2052,7 @@ async def dx_hotlisten_mode(
     if not ok_servers:
         ok_servers = [best.server]
 
-    decoder = MorseDecoder()
+    sample_rate_in = int(load_config().morse_decoder.sample_rate)
     player: AudioPlayer | None = None
     client: KiwiSDRClient | None = None
     current_server = best.server
@@ -2128,7 +2128,7 @@ async def dx_hotlisten_mode(
 
         if play_audio:
             player = AudioPlayer(
-                input_rate=decoder.sample_rate,
+                input_rate=sample_rate_in,
                 gain=audio_gain,
             )
             player.start()
@@ -2259,6 +2259,18 @@ async def dx_hotlisten_mode(
             max_conf = 0.0
             pieces: list[str] = []
             record_chunks: list[np.ndarray] = []
+            decoder = GgMorseStreamDecoder(
+                sample_rate_in=sample_rate_in,
+                history_s=3.0,
+                wpm_min=12,
+                wpm_max=40,
+                coarse_wpm_step=5,
+                min_on_dits=0.4,
+                min_off_dits=0.25,
+                emit_cost_gate=0.35,
+                full_search_period_frames=4,
+                tracking_level_delta=10,
+            )
 
             while (
                 time.monotonic() < dwell_deadline
@@ -2296,13 +2308,24 @@ async def dx_hotlisten_mode(
                     record_chunks.extend(drained)
 
                 chunks += len(drained)
-                decoded_text, confidence = decoder.decode(audio_data)
-                if decoded_text and float(confidence) >= float(min_confidence):
-                    decoded_hits += 1
-                    max_conf = max(float(max_conf), float(confidence))
-                    pieces.append(str(decoded_text))
+                for chunk in drained:
+                    res = decoder.feed(chunk)
+                    if str(res.text).strip():
+                        pieces.append(str(res.text))
+                        max_conf = max(float(max_conf), float(res.confidence))
+                    if str(res.text).strip() and float(res.confidence) >= float(
+                        min_confidence
+                    ):
+                        decoded_hits += 1
 
                 await asyncio.sleep(0)
+
+            tail = decoder.flush(tail_s=0.6)
+            if str(tail.text).strip():
+                pieces.append(str(tail.text))
+                max_conf = max(float(max_conf), float(tail.confidence))
+                if float(tail.confidence) >= float(min_confidence):
+                    decoded_hits += 1
 
             spot = spot_by_hz.get(tuned_hz)
             spot_prefix = "-"
@@ -2363,7 +2386,7 @@ async def dx_hotlisten_mode(
                     wav_path = write_wav_pcm16_mono(
                         out_dir / out_name,
                         samples=samples,
-                        sample_rate=int(decoder.sample_rate),
+                        sample_rate=int(sample_rate_in),
                     )
                     meta = {
                         "ts_utc": ts,
