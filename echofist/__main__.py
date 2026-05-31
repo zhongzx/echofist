@@ -3128,11 +3128,11 @@ def hotlisten(
     help="播放音量增益 (0-2)",
 )
 @click.option(
-    "--min-confidence",
+    "--max-cost",
     type=float,
-    default=0.9,
+    default=0.35,
     show_default=True,
-    help="认为是有效输出的最小置信度阈值",
+    help="gg 输出 gate：cost <= max_cost 才出字（稳定优先）",
 )
 @click.option(
     "--trace/--no-trace",
@@ -3148,15 +3148,15 @@ def replay_hits(
     realtime: bool,
     play_audio: bool,
     audio_gain: float,
-    min_confidence: float,
+    max_cost: float,
     trace: bool,
 ) -> None:
     """用“流式喂入”的方式复跑保存下来的 WAV（尽可能模拟在线 chunk 行为）。"""
     import json
     import math
 
-    from echofist.core.audio_io import read_wav_pcm16_mono, resample_audio_mono
-    from echofist.core.morse_decoder import MorseDecoder
+    from echofist.core.audio_io import read_wav_pcm16_mono
+    from echofist.core.morse_decoder import GgMorseStreamDecoder
 
     print_banner()
 
@@ -3189,19 +3189,6 @@ def replay_hits(
             console.print(f"[dim]skip empty wav: {wav_path}[/dim]")
             continue
 
-        decoder = MorseDecoder()
-        target_sr = int(decoder.sample_rate)
-        if target_sr <= 0:
-            raise click.ClickException(f"无效解码采样率: {target_sr}")
-
-        if sr_i != target_sr:
-            samples = resample_audio_mono(
-                samples,
-                in_rate=sr_i,
-                out_rate=target_sr,
-            )
-            sr_i = target_sr
-
         chunk_n = int(round(float(chunk_ms) / 1000.0 * float(sr_i)))
         chunk_n = max(1, int(chunk_n))
 
@@ -3214,11 +3201,24 @@ def replay_hits(
             )
             player.start()
 
-        hits = 0
-        max_conf = 0.0
+        decoder = GgMorseStreamDecoder(
+            sample_rate_in=sr_i,
+            history_s=3.0,
+            wpm_min=12,
+            wpm_max=40,
+            coarse_wpm_step=5,
+            min_on_dits=0.4,
+            min_off_dits=0.25,
+            emit_cost_gate=float(max_cost),
+            full_search_period_frames=4,
+            tracking_level_delta=10,
+        )
+
         pieces: list[str] = []
-        time_offset_s = 0.0
         last_print_at = -1.0
+        last_cost = math.nan
+        last_pitch = math.nan
+        last_wpm = math.nan
         for i in range(0, int(samples.size), int(chunk_n)):
             chunk = samples[i : i + int(chunk_n)]
             if chunk.size == 0:
@@ -3226,32 +3226,57 @@ def replay_hits(
             if player is not None:
                 player.feed(chunk)
 
-            decoded_text, conf = decoder.decode(chunk, time_offset=time_offset_s)
-            if decoded_text and float(conf) >= float(min_confidence):
-                hits += 1
-                max_conf = max(float(max_conf), float(conf))
-                pieces.append(str(decoded_text))
+            res = decoder.feed(chunk)
+            if str(res.text).strip():
+                pieces.append(str(res.text))
 
             if trace:
                 now_s = float(i) / float(sr_i)
-                should_print = bool(decoded_text) or (
-                    (not math.isfinite(last_print_at)) or (now_s - last_print_at) >= 1.0
+                cost = float(res.cost)
+                pitch = float(res.pitch_hz)
+                wpm = float(res.speed_wpm)
+                changed = (
+                    (not math.isfinite(last_cost))
+                    or abs(cost - float(last_cost)) >= 0.05
+                    or abs(pitch - float(last_pitch)) >= 20.0
+                    or abs(wpm - float(last_wpm)) >= 2.0
+                )
+                should_print = (
+                    bool(str(res.text).strip())
+                    or changed
+                    or (
+                        (not math.isfinite(last_print_at))
+                        or (now_s - last_print_at) >= 1.0
+                    )
                 )
                 if should_print:
                     last_print_at = now_s
                     console.print(
-                        f"[dim]t={now_s:6.2f}s conf={float(conf):.2f} "
-                        f"text={decoded_text or '-'}[/dim]"
+                        f"[dim]t={now_s:6.2f}s pitch={pitch:6.1f}Hz "
+                        f"wpm={wpm:5.1f} cost={cost:4.2f} "
+                        f"text={str(res.text).strip() or '-'}[/dim]"
                     )
+                last_cost = cost
+                last_pitch = pitch
+                last_wpm = wpm
 
-            time_offset_s += float(chunk.size) / float(sr_i)
             if realtime:
                 time.sleep(float(chunk.size) / float(sr_i))
 
         if player is not None:
             player.stop()
 
-        merged = " ".join(" ".join(pieces).split())
+        tail = decoder.flush(tail_s=0.6)
+        if str(tail.text).strip():
+            pieces.append(str(tail.text))
+
+        text = "".join(pieces)
+        collapsed = " ".join(str(text).strip().split())
+
+        last = decoder.get_last_good() or tail
+        cost = float(last.cost)
+        ok = bool(collapsed) and cost <= float(max_cost)
+        final_text = collapsed if ok else ""
         console.print(
             Panel(
                 "\n".join(
@@ -3259,9 +3284,11 @@ def replay_hits(
                         f"wav: {wav_path}",
                         f"sample_rate: {sr_i}",
                         f"chunk_ms: {float(chunk_ms):.1f}  chunk_n: {int(chunk_n)}",
-                        f"min_confidence: {float(min_confidence):.2f}",
-                        f"hits: {int(hits)}  max_conf: {float(max_conf):.2f}",
-                        f"text: {merged or '-'}",
+                        f"max_cost: {float(max_cost):.2f}",
+                        f"last pitch≈{float(last.pitch_hz):.1f}Hz  "
+                        f"wpm≈{float(last.speed_wpm):.1f}  "
+                        f"cost={float(cost):.2f}",
+                        f"text: {final_text or '-'}",
                     ]
                 ),
                 title="Replay Hits (stream-like)",
