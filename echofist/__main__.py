@@ -2558,6 +2558,82 @@ def version() -> None:
     print_banner()
 
 
+@cli.command("matrix-vision")
+@click.option(
+    "--seconds",
+    "-t",
+    type=float,
+    default=30.0,
+    show_default=True,
+    help="预览时长（秒）；<=0 表示持续运行直到 Ctrl-C",
+)
+@click.option(
+    "--fps",
+    type=click.IntRange(5, 30),
+    default=8,
+    show_default=True,
+    help="界面刷新率",
+)
+@click.option("--seed", type=int, default=None, help="随机种子（用于复现）")
+@click.option(
+    "--use-registry/--no-use-registry",
+    default=True,
+    show_default=True,
+    help="是否尝试使用本地注册表内容作为结晶素材",
+)
+@click.option(
+    "--rotate/--no-rotate",
+    default=True,
+    show_default=True,
+    help="是否启用字符“旋转”仿真（仅视觉效果）",
+)
+@click.option(
+    "--density",
+    type=click.FloatRange(0.1, 1.0),
+    default=0.35,
+    show_default=True,
+    help="字符密度（0.1 稀疏 - 1.0 密集）",
+)
+@click.option(
+    "--col-gap",
+    type=click.IntRange(0, 4),
+    default=1,
+    show_default=True,
+    help="列间距（字符数）",
+)
+@click.option(
+    "--gap-jitter",
+    type=click.FloatRange(0.0, 1.0),
+    default=0.6,
+    show_default=True,
+    help="列空隙抖动（0 无 - 1 强）",
+)
+def matrix_vision(
+    seconds: float,
+    fps: int,
+    seed: int | None,
+    use_registry: bool,
+    rotate: bool,
+    density: float,
+    col_gap: int,
+    gap_jitter: float,
+) -> None:
+    """矩阵雨风格的 TUI 视觉预览（不影响任何业务逻辑）"""
+    print_banner()
+    from echofist.ui.matrix_vision import run_matrix_vision
+
+    run_matrix_vision(
+        seconds=seconds,
+        fps=fps,
+        seed=seed,
+        use_registry=use_registry,
+        rotate=rotate,
+        density=density,
+        col_gap=col_gap,
+        gap_jitter=gap_jitter,
+    )
+
+
 @cli.command()
 @click.option("--callsign", "-c", default=None, help="您的呼号")
 @click.option("--email", "-e", default=None, help="您的邮箱")
