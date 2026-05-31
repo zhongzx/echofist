@@ -2977,6 +2977,10 @@ def listen(
 # 旧 MorseDecoder（包络+阈值）在短 chunk + 干扰下易把噪声切成最短字符（E/I/T）；
 # 当前主流程流解码已切换为 gg 流式（GgMorseStreamDecoder，cost<=0.35 才出字），
 # 请用同一 server/freq 做流式对比验证（OM5R 预期可稳定出现 TEST CQ NS0R TEST）。
+#
+# 注意：在线流式仍可能出现“人耳清晰但输出不理想/偶发误码”的情况（例如 W2RQ），
+# 这通常与频偏、带宽、AGC/压缩、干扰与 chunk 边界相关；需要后续进一步研究与调参，
+# 暂不在本分支继续扩展，先以“可复盘/可对比/可观测”的闭环收口。
 @click.option(
     "--min-confidence",
     type=float,
