@@ -979,7 +979,10 @@ async def monitor_mode(
     registry: KiwiSourceRegistry | None = None
     registry_candidates: list[str] = []
     if (with_registry and not interactive) or (learn and precheck):
-        registry = KiwiSourceRegistry()
+        try:
+            registry = KiwiSourceRegistry()
+        except Exception:
+            registry = None
     if with_registry and not interactive and registry is not None:
         registry_candidates = registry.pick_servers(target=registry_target)
 
@@ -1007,10 +1010,15 @@ async def monitor_mode(
         added = 0
         disabled = 0
         if learn and registry is not None:
-            added, disabled = registry.record_scans(
-                scan_results,
-                max_total=max_store,
-            )
+            try:
+                added, disabled = registry.record_scans(
+                    scan_results,
+                    max_total=max_store,
+                )
+            except Exception as e:
+                console.print(
+                    f"[dim]注册表写入失败，已跳过学习：{type(e).__name__}[/dim]"
+                )
         by_server: dict[str, KiwiReachabilityResult] = {
             r.server: r for r in scan_results
         }
@@ -1638,7 +1646,12 @@ async def listen_mode(
             fetch_status=precheck_fetch_status,
         )
         if learn and registry is not None:
-            registry.record_scans(scan_results, max_total=max_store)
+            try:
+                registry.record_scans(scan_results, max_total=max_store)
+            except Exception as e:
+                console.print(
+                    f"[dim]注册表写入失败，已跳过学习：{type(e).__name__}[/dim]"
+                )
 
         ok = []
         for r in scan_results:
@@ -1963,7 +1976,12 @@ async def dx_hotlisten_mode(
             fetch_status=precheck_fetch_status,
         )
         if learn and registry is not None:
-            registry.record_scans(scan_results, max_total=max_store)
+            try:
+                registry.record_scans(scan_results, max_total=max_store)
+            except Exception as e:
+                console.print(
+                    f"[dim]注册表写入失败，已跳过学习：{type(e).__name__}[/dim]"
+                )
 
         ok = []
         for r in scan_results:
@@ -2331,7 +2349,9 @@ async def dx_hotlisten_mode(
                     safe_dx = str(spot_prefix).strip().replace("/", "_") or "-"
                     out_dir = Path(str(save_dir))
                     out_dir.mkdir(parents=True, exist_ok=True)
-                    ts = datetime.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+                    ts = datetime.datetime.now(datetime.timezone.utc).strftime(
+                        "%Y%m%dT%H%M%SZ"
+                    )
                     out_name = (
                         f"hotlisten_{ts}_{safe_server}_{tuned_mhz:0.6f}MHz_"
                         f"dx_{safe_dx}.wav"
@@ -2365,6 +2385,9 @@ async def dx_hotlisten_mode(
                     saved_count += 1
                     saved_until_by_hz[tuned_hz] = now + float(save_cooldown_seconds)
                     console.print(f"[dim]saved: {wav_path}[/dim]")
+                    if saved_count >= int(save_max_files):
+                        console.print("[dim]已保存达到上限，结束本次 hotlisten[/dim]")
+                        break
 
     finally:
         if client is not None:
@@ -2918,10 +2941,12 @@ def listen(
     show_default=True,
     help="总运行时长（秒）",
 )
+# 复盘抓样本默认策略：稳定优先（宁可漏、不可假）。提高置信度阈值，命中即落盘 WAV+JSONL；
+# 默认最多抓 3 条样本就结束，便于交付给 CW 解码组做离线复盘（流解码 vs 静态解码对比）。
 @click.option(
     "--min-confidence",
     type=float,
-    default=0.75,
+    default=0.9,
     show_default=True,
     help="认为是有效解码的最小置信度阈值",
 )
@@ -2941,7 +2966,7 @@ def listen(
 @click.option(
     "--save-min-hits",
     type=click.IntRange(1, 999),
-    default=8,
+    default=3,
     show_default=True,
     help="触发保存的最小 hits（减少噪声误触发）",
 )
@@ -2955,7 +2980,7 @@ def listen(
 @click.option(
     "--save-max-files",
     type=click.IntRange(1, 999),
-    default=30,
+    default=3,
     show_default=True,
     help="本次运行最多保存多少条 wav（防止刷盘）",
 )
@@ -3473,7 +3498,10 @@ def scan(
     registry: KiwiSourceRegistry | None = None
     try:
         if with_registry or learn:
-            registry = KiwiSourceRegistry()
+            try:
+                registry = KiwiSourceRegistry()
+            except Exception:
+                registry = None
         if with_registry and registry is not None:
             for s in registry.pick_servers(target=registry_target):
                 if s and s not in targets:
@@ -3492,14 +3520,19 @@ def scan(
             )
         )
         if learn and registry is not None:
-            added, disabled = registry.record_scans(results, max_total=max_store)
-            console.print(
-                Panel(
-                    f"新增：{added}\n本次禁用：{disabled}",
-                    title="学习完成",
-                    border_style="green",
+            try:
+                added, disabled = registry.record_scans(results, max_total=max_store)
+                console.print(
+                    Panel(
+                        f"新增：{added}\n本次禁用：{disabled}",
+                        title="学习完成",
+                        border_style="green",
+                    )
                 )
-            )
+            except Exception as e:
+                console.print(
+                    f"[dim]注册表写入失败，已跳过学习：{type(e).__name__}[/dim]"
+                )
     finally:
         if registry is not None:
             registry.close()
