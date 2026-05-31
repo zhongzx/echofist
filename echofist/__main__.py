@@ -1920,6 +1920,11 @@ async def dx_hotlisten_mode(
     dwell_seconds: float,
     total_seconds: float,
     min_confidence: float,
+    save_hits: bool,
+    save_dir: str,
+    save_min_hits: int,
+    save_cooldown_seconds: float,
+    save_max_files: int,
     auto_switch: bool,
 ) -> None:
     registry: KiwiSourceRegistry | None = None
@@ -2010,6 +2015,8 @@ async def dx_hotlisten_mode(
                         f"poll: {poll_seconds:.1f}s  max_freqs={int(max_freqs)}",
                         f"dwell: {dwell_seconds:.1f}s  total: {total_seconds:.1f}s",
                         f"min_conf: {min_confidence:.2f}",
+                        f"save_hits: {'是' if save_hits else '否'}",
+                        f"save_dir: {save_dir}",
                         f"auto_switch: {'是' if auto_switch else '否'}",
                         f"播放: {'是' if play_audio else '否'}",
                     ]
@@ -2117,6 +2124,8 @@ async def dx_hotlisten_mode(
         dx_call_text = str(dx_call).strip() if dx_call is not None else ""
         effective_dx_call: str | None = dx_call_text or None
         last_spots_print_at = 0.0
+        saved_count = 0
+        saved_until_by_hz: dict[int, float] = {}
 
         while True:
             now = time.monotonic()
@@ -2231,6 +2240,7 @@ async def dx_hotlisten_mode(
             decoded_hits = 0
             max_conf = 0.0
             pieces: list[str] = []
+            record_chunks: list[np.ndarray] = []
 
             while (
                 time.monotonic() < dwell_deadline
@@ -2263,6 +2273,9 @@ async def dx_hotlisten_mode(
                 if player is not None:
                     for chunk in drained:
                         player.feed(chunk)
+
+                if save_hits:
+                    record_chunks.extend(drained)
 
                 chunks += len(drained)
                 decoded_text, confidence = decoder.decode(audio_data)
@@ -2298,6 +2311,60 @@ async def dx_hotlisten_mode(
                 f"info={spot_info} "
                 f"text={text_snip}"
             )
+
+            if (
+                save_hits
+                and saved_count < int(save_max_files)
+                and decoded_hits >= int(save_min_hits)
+                and max_conf >= float(min_confidence)
+                and record_chunks
+            ):
+                now = time.monotonic()
+                if now >= float(saved_until_by_hz.get(tuned_hz, 0.0)):
+                    import datetime
+                    import json
+                    from pathlib import Path
+
+                    from echofist.core.audio_io import write_wav_pcm16_mono
+
+                    safe_server = current_server.replace(":", "_").replace("/", "_")
+                    safe_dx = str(spot_prefix).strip().replace("/", "_") or "-"
+                    out_dir = Path(str(save_dir))
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    ts = datetime.datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+                    out_name = (
+                        f"hotlisten_{ts}_{safe_server}_{tuned_mhz:0.6f}MHz_"
+                        f"dx_{safe_dx}.wav"
+                    )
+                    samples = np.concatenate(record_chunks).astype(
+                        np.float32,
+                        copy=False,
+                    )
+                    wav_path = write_wav_pcm16_mono(
+                        out_dir / out_name,
+                        samples=samples,
+                        sample_rate=int(decoder.sample_rate),
+                    )
+                    meta = {
+                        "ts_utc": ts,
+                        "server": current_server,
+                        "frequency_mhz": float(tuned_mhz),
+                        "dx": spot_prefix,
+                        "info": spot_info,
+                        "hits": int(decoded_hits),
+                        "max_conf": float(max_conf),
+                        "chunks": int(chunks),
+                        "timeouts": int(timeouts),
+                        "text": text,
+                        "wav": str(wav_path),
+                    }
+                    with (out_dir / "hotlisten_hits.jsonl").open(
+                        "a", encoding="utf-8"
+                    ) as f:
+                        f.write(json.dumps(meta, ensure_ascii=False) + "\n")
+                    saved_count += 1
+                    saved_until_by_hz[tuned_hz] = now + float(save_cooldown_seconds)
+                    console.print(f"[dim]saved: {wav_path}[/dim]")
 
     finally:
         if client is not None:
@@ -2859,6 +2926,40 @@ def listen(
     help="认为是有效解码的最小置信度阈值",
 )
 @click.option(
+    "--save-hits/--no-save-hits",
+    default=True,
+    show_default=True,
+    help="当检测到有效解码(hits)时保存 wav 与 jsonl 记录（用于离线回放与调参）",
+)
+@click.option(
+    "--save-dir",
+    type=str,
+    default="recordings_hotlisten",
+    show_default=True,
+    help="命中保存目录",
+)
+@click.option(
+    "--save-min-hits",
+    type=click.IntRange(1, 999),
+    default=8,
+    show_default=True,
+    help="触发保存的最小 hits（减少噪声误触发）",
+)
+@click.option(
+    "--save-cooldown-seconds",
+    type=float,
+    default=90.0,
+    show_default=True,
+    help="同一频点两次保存之间的冷却时间（秒）",
+)
+@click.option(
+    "--save-max-files",
+    type=click.IntRange(1, 999),
+    default=30,
+    show_default=True,
+    help="本次运行最多保存多少条 wav（防止刷盘）",
+)
+@click.option(
     "--auto-switch/--no-auto-switch",
     default=True,
     show_default=True,
@@ -2893,6 +2994,11 @@ def hotlisten(
     dwell_seconds: float,
     total_seconds: float,
     min_confidence: float,
+    save_hits: bool,
+    save_dir: str,
+    save_min_hits: int,
+    save_cooldown_seconds: float,
+    save_max_files: int,
     auto_switch: bool,
 ) -> None:
     """DXSummit 热点导航式监听：按 spots 频点轮询并实时 CW 解码（稳定优先）"""
@@ -2927,6 +3033,11 @@ def hotlisten(
             dwell_seconds=float(dwell_seconds),
             total_seconds=float(total_seconds),
             min_confidence=float(min_confidence),
+            save_hits=bool(save_hits),
+            save_dir=str(save_dir),
+            save_min_hits=int(save_min_hits),
+            save_cooldown_seconds=float(save_cooldown_seconds),
+            save_max_files=int(save_max_files),
             auto_switch=bool(auto_switch),
         )
     )
