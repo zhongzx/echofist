@@ -1914,6 +1914,8 @@ async def dx_hotlisten_mode(
     modes: str,
     spots_limit: int,
     poll_seconds: float,
+    print_spots: bool,
+    print_spots_interval: float,
     max_freqs: int,
     dwell_seconds: float,
     total_seconds: float,
@@ -2114,6 +2116,7 @@ async def dx_hotlisten_mode(
         empty_polls = 0
         dx_call_text = str(dx_call).strip() if dx_call is not None else ""
         effective_dx_call: str | None = dx_call_text or None
+        last_spots_print_at = 0.0
 
         while True:
             now = time.monotonic()
@@ -2130,6 +2133,24 @@ async def dx_hotlisten_mode(
                         timeout_seconds=8.0,
                         user_agent="EchoFist",
                     )
+                    if bool(print_spots) and (
+                        time.monotonic() - float(last_spots_print_at)
+                    ) >= float(print_spots_interval):
+                        head = spots[: min(8, len(spots))]
+                        if head:
+                            console.print(
+                                f"[dim]dxsummit refresh: n={len(spots)} "
+                                f"dx={effective_dx_call or '-'} band={band or '-'} "
+                                f"modes={modes}[/dim]"
+                            )
+                            for s in head:
+                                info = str(getattr(s, "info", "") or "").strip()
+                                info = info[:60] + ("…" if len(info) > 60 else "")
+                                console.print(
+                                    f"[dim]- {s.utc_hhmm} {s.frequency_mhz:9.4f} "
+                                    f"{s.dx_call:>10} {info}[/dim]"
+                                )
+                        last_spots_print_at = time.monotonic()
                     freqs_mhz = pick_frequency_candidates_mhz(
                         spots,
                         max_freqs=int(max_freqs),
@@ -2217,16 +2238,22 @@ async def dx_hotlisten_mode(
             ):
                 if client is None:
                     break
+                if not client.connected:
+                    await switch_server(reason="disconnected")
+                    break
                 audio_data = await client.get_audio_chunk(timeout_seconds=0.5)
                 if audio_data is None:
                     timeouts += 1
+                    if not client.connected:
+                        await switch_server(reason="disconnected")
+                        break
                     if client.get_last_audio_age_seconds() >= 12.0:
                         await switch_server(reason="audio stalled")
                         break
                     await asyncio.sleep(0.01)
                     continue
 
-                drained = client.drain_audio_chunks(max_chunks=8)
+                drained = client.drain_audio_chunks(max_chunks=64)
                 if drained:
                     drained.insert(0, audio_data)
                     audio_data = drained[-1]
@@ -2683,7 +2710,12 @@ def listen(
 @click.option(
     "--bandwidth", "-b", type=int, default=500, show_default=True, help="带宽 (Hz)"
 )
-@click.option("--play-audio", is_flag=True, help="播放接收到的音频到默认输出设备")
+@click.option(
+    "--play-audio/--no-play-audio",
+    default=True,
+    show_default=True,
+    help="是否播放接收到的音频到默认输出设备",
+)
 @click.option(
     "--audio-gain",
     type=float,
@@ -2786,6 +2818,19 @@ def listen(
     help="拉取 spots 的周期（秒）",
 )
 @click.option(
+    "--print-spots/--no-print-spots",
+    default=True,
+    show_default=True,
+    help="是否打印每次刷新获得的 spots 概览",
+)
+@click.option(
+    "--print-spots-interval",
+    type=float,
+    default=60.0,
+    show_default=True,
+    help="打印 spots 概览的最小间隔（秒）",
+)
+@click.option(
     "--max-freqs",
     type=click.IntRange(1, 30),
     default=10,
@@ -2842,6 +2887,8 @@ def hotlisten(
     modes: str,
     spots_limit: int,
     poll_seconds: float,
+    print_spots: bool,
+    print_spots_interval: float,
     max_freqs: int,
     dwell_seconds: float,
     total_seconds: float,
@@ -2874,6 +2921,8 @@ def hotlisten(
             modes=str(modes),
             spots_limit=int(spots_limit),
             poll_seconds=float(poll_seconds),
+            print_spots=bool(print_spots),
+            print_spots_interval=float(print_spots_interval),
             max_freqs=int(max_freqs),
             dwell_seconds=float(dwell_seconds),
             total_seconds=float(total_seconds),

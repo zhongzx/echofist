@@ -515,7 +515,7 @@ class KiwiSDRClient:
         *,
         password: str = "",
         ident_user: str | None = None,
-    ):
+    ) -> None:
         """
         初始化 KiwiSDR 客户端
 
@@ -543,7 +543,7 @@ class KiwiSDRClient:
         self._low_cut_hz: int = 300
         self._high_cut_hz: int = 800
         self._decoder = _ImaAdpcmDecoder()
-        self._audio_queue: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=8)
+        self._audio_queue: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=32)
         self._event_queue: asyncio.Queue[KiwiClientEvent] = asyncio.Queue(maxsize=32)
         self._ready_event: asyncio.Event = asyncio.Event()
         self._reader_task: asyncio.Task[None] | None = None
@@ -564,6 +564,8 @@ class KiwiSDRClient:
         self._compression_enabled: bool = False
         self._ar_ok_sent: bool = False
         self._ws_tag_counts: dict[str, int] = {}
+        self._audio_queue_drop_last_log: float = 0.0
+        self._audio_queue_drop_suppressed: int = 0
 
     def _emit_event(self, name: str) -> None:
         try:
@@ -945,7 +947,17 @@ class KiwiSDRClient:
         if self._audio_queue.full():
             try:
                 _ = self._audio_queue.get_nowait()
-                self.logger.warning("Audio queue full, dropping oldest sample")
+                now = time.monotonic()
+                if now - float(self._audio_queue_drop_last_log) >= 1.0:
+                    suppressed = int(self._audio_queue_drop_suppressed)
+                    suffix = f" (suppressed={suppressed})" if suppressed else ""
+                    self.logger.warning(
+                        f"Audio queue full, dropping oldest sample{suffix}"
+                    )
+                    self._audio_queue_drop_last_log = float(now)
+                    self._audio_queue_drop_suppressed = 0
+                else:
+                    self._audio_queue_drop_suppressed += 1
             except asyncio.QueueEmpty:
                 pass
         await self._audio_queue.put(samples)
