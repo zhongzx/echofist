@@ -1908,6 +1908,8 @@ async def dx_hotlisten_mode(
     learn: bool,
     max_store: int,
     dx_call: str | None,
+    dx_call_strict: bool,
+    dx_call_relax_after: int,
     band: str | None,
     modes: str,
     spots_limit: int,
@@ -1916,10 +1918,12 @@ async def dx_hotlisten_mode(
     dwell_seconds: float,
     total_seconds: float,
     min_confidence: float,
+    auto_switch: bool,
 ) -> None:
     registry: KiwiSourceRegistry | None = None
     candidates: list[str] = []
     best: KiwiReachabilityResult | None = None
+    ok_servers: list[str] = []
     try:
         if with_registry or learn:
             try:
@@ -1980,6 +1984,7 @@ async def dx_hotlisten_mode(
             )
         )
         best = ok[0]
+        ok_servers = [r.server for r in ok]
 
         users_text = "?"
         if best.users is not None and best.users_max is not None:
@@ -2003,6 +2008,7 @@ async def dx_hotlisten_mode(
                         f"poll: {poll_seconds:.1f}s  max_freqs={int(max_freqs)}",
                         f"dwell: {dwell_seconds:.1f}s  total: {total_seconds:.1f}s",
                         f"min_conf: {min_confidence:.2f}",
+                        f"auto_switch: {'是' if auto_switch else '否'}",
                         f"播放: {'是' if play_audio else '否'}",
                     ]
                 ),
@@ -2016,15 +2022,82 @@ async def dx_hotlisten_mode(
 
     if best is None:
         raise click.ClickException("未能选择可用电台")
+    if not ok_servers:
+        ok_servers = [best.server]
 
-    client = KiwiSDRClient(best.server, password=password, ident_user=ident_user)
     decoder = MorseDecoder()
     player: AudioPlayer | None = None
+    client: KiwiSDRClient | None = None
+    current_server = best.server
+    server_index = 0
     try:
-        await client.connect()
-        await client.set_mode("cw")
-        await client.set_bandwidth(bandwidth)
-        await client.start_audio_stream()
+        server_fail_until: dict[str, float] = {}
+        server_cooldown_seconds = float(load_config().kiwi_sdr.server_cooldown_seconds)
+
+        async def connect_to_server(server: str) -> KiwiSDRClient:
+            c = KiwiSDRClient(server, password=password, ident_user=ident_user)
+            await c.connect()
+            await c.set_mode("cw")
+            await c.set_bandwidth(bandwidth)
+            await c.start_audio_stream()
+            return c
+
+        async def switch_server(*, reason: str) -> None:
+            nonlocal client, current_server, server_index
+            if not auto_switch:
+                return
+            n = len(ok_servers)
+            if n <= 1:
+                return
+            old = current_server
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                client = None
+            if player is not None:
+                player.clear()
+
+            server_fail_until[old] = time.monotonic() + server_cooldown_seconds
+            start_index = (server_index + 1) % n
+            last_error: str | None = None
+            for i in range(n):
+                idx = (start_index + i) % n
+                cand = ok_servers[idx]
+                if time.monotonic() < server_fail_until.get(cand, 0.0):
+                    continue
+                try:
+                    client = await connect_to_server(cand)
+                    current_server = cand
+                    server_index = idx
+                    console.print(
+                        f"[dim]server switch: {old} -> {cand} ({reason})[/dim]"
+                    )
+                    return
+                except Exception as e:
+                    last_error = str(e)
+                    server_fail_until[cand] = time.monotonic() + server_cooldown_seconds
+                    continue
+            console.print(
+                f"[dim]server switch failed ({reason}): {last_error or 'unknown'}[/dim]"
+            )
+
+        connected = False
+        for idx, cand in enumerate(ok_servers):
+            if time.monotonic() < server_fail_until.get(cand, 0.0):
+                continue
+            try:
+                client = await connect_to_server(cand)
+                current_server = cand
+                server_index = idx
+                connected = True
+                break
+            except Exception:
+                server_fail_until[cand] = time.monotonic() + server_cooldown_seconds
+                continue
+        if not connected or client is None:
+            raise click.ClickException("连接失败：没有可用的 KiwiSDR 电台")
 
         if play_audio:
             player = AudioPlayer(
@@ -2038,6 +2111,9 @@ async def dx_hotlisten_mode(
         freq_queue: deque[int] = deque()
         spot_by_hz: dict[int, Any] = {}
         poll_errors = 0
+        empty_polls = 0
+        dx_call_text = str(dx_call).strip() if dx_call is not None else ""
+        effective_dx_call: str | None = dx_call_text or None
 
         while True:
             now = time.monotonic()
@@ -2047,7 +2123,7 @@ async def dx_hotlisten_mode(
             if (not freq_queue) or now >= float(next_poll_at):
                 try:
                     spots = await fetch_dxsummit_spots(
-                        dx_call=dx_call,
+                        dx_call=effective_dx_call,
                         band=band,
                         modes=str(modes).strip(),
                         limit=int(spots_limit),
@@ -2058,18 +2134,30 @@ async def dx_hotlisten_mode(
                         spots,
                         max_freqs=int(max_freqs),
                     )
-                    freq_queue.clear()
-                    spot_by_hz.clear()
-                    for s in spots:
-                        hz = int(round(float(s.frequency_mhz) * 1_000_000.0))
-                        if hz not in spot_by_hz:
-                            spot_by_hz[hz] = s
-                    for f_mhz in freqs_mhz:
-                        hz = int(round(float(f_mhz) * 1_000_000.0))
-                        freq_queue.append(int(hz))
+                    if freqs_mhz:
+                        freq_queue.clear()
+                        spot_by_hz.clear()
+                        for s in spots:
+                            hz = int(round(float(s.frequency_mhz) * 1_000_000.0))
+                            if hz not in spot_by_hz:
+                                spot_by_hz[hz] = s
+                        for f_mhz in freqs_mhz:
+                            hz = int(round(float(f_mhz) * 1_000_000.0))
+                            freq_queue.append(int(hz))
                     if not freq_queue:
+                        empty_polls += 1
+                        if (
+                            (not dx_call_strict)
+                            and effective_dx_call is not None
+                            and int(empty_polls) >= int(max(1, dx_call_relax_after))
+                        ):
+                            console.print(
+                                "[dim]dxsummit: 目标呼号暂无 spots，已自动放宽为全量热点[/dim]"
+                            )
+                            effective_dx_call = None
+                            empty_polls = 0
                         console.print(
-                            f"[dim]dxsummit: 暂无可用 spots（dx={dx_call or '-'} "
+                            f"[dim]dxsummit: 暂无可用 spots（dx={effective_dx_call or '-'} "
                             f"band={band or '-'} modes={modes})[/dim]"
                         )
                     poll_errors = 0
@@ -2086,22 +2174,32 @@ async def dx_hotlisten_mode(
                 next_poll_at = time.monotonic() + backoff
 
                 if not freq_queue:
+                    if client is not None:
+                        client.drain_audio_chunks(max_chunks=256)
                     await asyncio.sleep(0.8)
                     continue
 
             tuned_hz = int(freq_queue.popleft())
             tuned_mhz = float(tuned_hz) / 1_000_000.0
             try:
+                if client is None or not client.connected:
+                    await switch_server(reason="disconnected")
+                    if client is None or not client.connected:
+                        await asyncio.sleep(0.4)
+                        continue
                 await client.set_frequency(float(tuned_mhz))
                 if player is not None:
                     player.clear()
             except Exception as e:
                 console.print(f"[dim]tune failed: {tuned_mhz:.6f} ({e})[/dim]")
+                await switch_server(reason="tune failed")
                 await asyncio.sleep(0.2)
                 continue
 
             warm_until = time.monotonic() + 0.45
             while time.monotonic() < warm_until:
+                if client is None:
+                    break
                 _ = await client.get_audio_chunk(timeout_seconds=0.05)
                 await asyncio.sleep(0)
 
@@ -2117,10 +2215,13 @@ async def dx_hotlisten_mode(
                 time.monotonic() < dwell_deadline
                 and time.monotonic() - start < float(total_seconds)
             ):
+                if client is None:
+                    break
                 audio_data = await client.get_audio_chunk(timeout_seconds=0.5)
                 if audio_data is None:
                     timeouts += 1
                     if client.get_last_audio_age_seconds() >= 12.0:
+                        await switch_server(reason="audio stalled")
                         break
                     await asyncio.sleep(0.01)
                     continue
@@ -2161,6 +2262,7 @@ async def dx_hotlisten_mode(
             console.print(
                 f"[{elapsed:6.1f}s] {spot_time} "
                 f"{tuned_mhz:9.6f}MHz "
+                f"server={current_server} "
                 f"dx={spot_prefix:>10} "
                 f"hits={decoded_hits:>3} "
                 f"conf={max_conf:>4.2f} "
@@ -2171,10 +2273,11 @@ async def dx_hotlisten_mode(
             )
 
     finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
         if player is not None:
             player.stop()
 
@@ -2643,6 +2746,19 @@ def listen(
 )
 @click.option("--dx-call", type=str, default=None, help="仅跟踪指定 DX 呼号（可选）")
 @click.option(
+    "--dx-call-strict/--no-dx-call-strict",
+    default=False,
+    show_default=True,
+    help="是否严格只看指定呼号（否则将自动放宽为全量热点）",
+)
+@click.option(
+    "--dx-call-relax-after",
+    type=click.IntRange(1, 20),
+    default=3,
+    show_default=True,
+    help="指定 dx-call 时，连续多少次空结果后自动放宽",
+)
+@click.option(
     "--band",
     type=click.Choice(["40m", "20m", "17m", "15m", "12m", "10m"]),
     default=None,
@@ -2697,6 +2813,12 @@ def listen(
     show_default=True,
     help="认为是有效解码的最小置信度阈值",
 )
+@click.option(
+    "--auto-switch/--no-auto-switch",
+    default=True,
+    show_default=True,
+    help="当前共享电台异常/无音频时是否自动切换到其他候选源",
+)
 def hotlisten(
     server: tuple[str, ...],
     password: str,
@@ -2714,6 +2836,8 @@ def hotlisten(
     learn: bool,
     max_store: int,
     dx_call: str | None,
+    dx_call_strict: bool,
+    dx_call_relax_after: int,
     band: str | None,
     modes: str,
     spots_limit: int,
@@ -2722,6 +2846,7 @@ def hotlisten(
     dwell_seconds: float,
     total_seconds: float,
     min_confidence: float,
+    auto_switch: bool,
 ) -> None:
     """DXSummit 热点导航式监听：按 spots 频点轮询并实时 CW 解码（稳定优先）"""
     print_banner()
@@ -2743,6 +2868,8 @@ def hotlisten(
             learn=bool(learn),
             max_store=int(max_store),
             dx_call=dx_call,
+            dx_call_strict=bool(dx_call_strict),
+            dx_call_relax_after=int(dx_call_relax_after),
             band=band,
             modes=str(modes),
             spots_limit=int(spots_limit),
@@ -2751,6 +2878,7 @@ def hotlisten(
             dwell_seconds=float(dwell_seconds),
             total_seconds=float(total_seconds),
             min_confidence=float(min_confidence),
+            auto_switch=bool(auto_switch),
         )
     )
 
