@@ -2981,6 +2981,267 @@ def auto(freq_range: str, contest: bool) -> None:
     console.print(f"比赛模式: [green]{'是' if contest else '否'}[/green]")
 
 
+@cli.command("decode-wavs")
+@click.option(
+    "--dir",
+    "directory",
+    type=click.Path(exists=True, file_okay=False, dir_okay=True, path_type=str),
+    required=True,
+    help="包含 WAV 文件的目录",
+)
+@click.option(
+    "--glob",
+    "glob_pattern",
+    default="*.wav",
+    show_default=True,
+    help="文件匹配模式（glob）",
+)
+@click.option(
+    "--limit",
+    type=click.IntRange(0, 2000),
+    default=0,
+    show_default=True,
+    help="最多处理的文件数（0 表示不限制）",
+)
+@click.option(
+    "--min-seconds",
+    type=float,
+    default=20.0,
+    show_default=True,
+    help="忽略时长小于该值的短音频（秒）",
+)
+@click.option(
+    "--backend",
+    type=click.Choice(["gg"], case_sensitive=False),
+    default="gg",
+    show_default=True,
+    help="解码后端：gg=ggmorse 风格复刻（4k+STFFT+滑动能量+cost）",
+)
+@click.option(
+    "--gg-max-cost",
+    type=float,
+    default=0.35,
+    show_default=True,
+    help="gg：最大允许 cost（超过则认为不稳定并丢弃输出）",
+)
+@click.option(
+    "--gg-wpm-min",
+    type=int,
+    default=12,
+    show_default=True,
+    help="gg：扫描最小 WPM",
+)
+@click.option(
+    "--gg-wpm-max",
+    type=int,
+    default=40,
+    show_default=True,
+    help="gg：扫描最大 WPM",
+)
+@click.option(
+    "--gg-history-s",
+    type=float,
+    default=3.0,
+    show_default=True,
+    help="gg：分析窗口长度（秒）",
+)
+@click.option(
+    "--gg-coarse-wpm-step",
+    type=int,
+    default=5,
+    show_default=True,
+    help="gg：粗扫 WPM 步长（5 更精细但更耗 CPU；10 更快）",
+)
+@click.option(
+    "--gg-min-on-dits",
+    type=float,
+    default=0.4,
+    show_default=True,
+    help="gg：最小 on 时长（dit 倍数），低于此值视为毛刺噪声",
+)
+@click.option(
+    "--gg-min-off-dits",
+    type=float,
+    default=0.25,
+    show_default=True,
+    help="gg：最小 off 时长（dit 倍数），低于此值会触发缝合",
+)
+@click.option(
+    "--gg-full-search-period-frames",
+    type=int,
+    default=4,
+    show_default=True,
+    help="gg：每隔多少帧做一次全量搜索（越大越省 CPU，但跟踪恢复慢）",
+)
+@click.option(
+    "--gg-tracking-level-delta",
+    type=int,
+    default=10,
+    show_default=True,
+    help="gg：跟踪模式下 level 搜索半径（best_level±delta）",
+)
+@click.option(
+    "--out",
+    "out_jsonl",
+    type=click.Path(dir_okay=False, path_type=str),
+    default=None,
+    help="可选：输出 jsonl 明细到指定路径",
+)
+def decode_wavs(
+    directory: str,
+    glob_pattern: str,
+    limit: int,
+    min_seconds: float,
+    backend: str,
+    gg_max_cost: float,
+    gg_wpm_min: int,
+    gg_wpm_max: int,
+    gg_history_s: float,
+    gg_coarse_wpm_step: int,
+    gg_min_on_dits: float,
+    gg_min_off_dits: float,
+    gg_full_search_period_frames: int,
+    gg_tracking_level_delta: int,
+    out_jsonl: str | None,
+) -> None:
+    import json
+    import wave
+    from pathlib import Path
+
+    import numpy as np
+    from rich.table import Table
+
+    from echofist.core.morse_decoder import gg_decode_mono
+
+    if str(backend).lower() != "gg":
+        raise click.ClickException(f"不支持的 backend: {backend}")
+
+    base = Path(directory)
+    paths = sorted(base.glob(glob_pattern))
+    wavs = [p for p in paths if p.is_file() and p.suffix.lower() == ".wav"]
+    if limit > 0:
+        wavs = wavs[: int(limit)]
+    if not wavs:
+        raise click.ClickException("未找到任何 WAV 文件")
+
+    def read_wav_pcm16_mono(path: Path) -> tuple[int, np.ndarray]:
+        with wave.open(str(path), "rb") as wf:
+            sr = int(wf.getframerate())
+            ch = int(wf.getnchannels())
+            sw = int(wf.getsampwidth())
+            n = int(wf.getnframes())
+            raw = wf.readframes(n)
+        if sr <= 0:
+            raise click.ClickException(f"{path}: invalid sample rate")
+        if sw != 2:
+            raise click.ClickException(f"{path}: only 16-bit PCM supported")
+        x = np.frombuffer(raw, dtype=np.int16)
+        if ch > 1:
+            x = x.reshape(-1, ch).mean(axis=1)
+        y = (x.astype(np.float32) / 32768.0).astype(np.float32, copy=False)
+        return sr, y
+
+    table = Table(title="离线解码（WAV）")
+    table.add_column("File", overflow="fold")
+    table.add_column("Sec", justify="right", no_wrap=True)
+    table.add_column("Hits", justify="right", no_wrap=True)
+    table.add_column("MaxConf", justify="right", no_wrap=True)
+    table.add_column("Pitch", justify="right", no_wrap=True)
+    table.add_column("WPM", justify="right", no_wrap=True)
+    table.add_column("Cost", justify="right", no_wrap=True)
+    table.add_column("Text", overflow="fold")
+
+    out_fp = None
+    if out_jsonl is not None and str(out_jsonl).strip():
+        out_path = Path(str(out_jsonl).strip())
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_fp = out_path.open("w", encoding="utf-8")
+
+    total_hits = 0
+    skipped_short = 0
+    try:
+        for p in wavs:
+            sr, x = read_wav_pcm16_mono(p)
+            seconds = float(x.size) / float(sr)
+            if float(seconds) < float(min_seconds):
+                skipped_short += 1
+                continue
+
+            res = gg_decode_mono(
+                x,
+                sample_rate=int(sr),
+                history_s=float(gg_history_s),
+                wpm_min=int(gg_wpm_min),
+                wpm_max=int(gg_wpm_max),
+                coarse_wpm_step=int(gg_coarse_wpm_step),
+                min_on_dits=float(gg_min_on_dits),
+                min_off_dits=float(gg_min_off_dits),
+                emit_cost_gate=float(gg_max_cost),
+                full_search_period_frames=int(gg_full_search_period_frames),
+                tracking_level_delta=int(gg_tracking_level_delta),
+            )
+            conf = float(res.confidence)
+            cost = float(res.cost)
+            ok = bool(res.text) and cost <= float(gg_max_cost)
+            text = str(res.text).strip() if ok else ""
+            hits = int(sum(1 for ch in text if str(ch).isalnum())) if ok else 0
+            total_hits += int(hits)
+
+            text_snip = text[:120] + ("…" if len(text) > 120 else "")
+            table.add_row(
+                str(p.name),
+                f"{seconds:.1f}",
+                str(int(hits)),
+                f"{conf:.2f}",
+                f"{float(res.pitch_hz):.0f}" if float(res.pitch_hz) > 0.0 else "0",
+                f"{float(res.speed_wpm):.1f}" if float(res.speed_wpm) > 0.0 else "0.0",
+                f"{float(cost):.2f}" if float(cost) > 0.0 else "0.00",
+                text_snip,
+            )
+
+            if out_fp is not None:
+                rec = {
+                    "file": str(p),
+                    "sample_rate": int(sr),
+                    "seconds": float(seconds),
+                    "hits": int(hits),
+                    "max_conf": float(conf),
+                    "backend": "gg",
+                    "pitch_hz": float(res.pitch_hz),
+                    "speed_wpm": float(res.speed_wpm),
+                    "cost": float(cost),
+                    "gg_history_s": float(gg_history_s),
+                    "gg_wpm_min": int(gg_wpm_min),
+                    "gg_wpm_max": int(gg_wpm_max),
+                    "gg_coarse_wpm_step": int(gg_coarse_wpm_step),
+                    "gg_min_on_dits": float(gg_min_on_dits),
+                    "gg_min_off_dits": float(gg_min_off_dits),
+                    "gg_full_search_period_frames": int(gg_full_search_period_frames),
+                    "gg_tracking_level_delta": int(gg_tracking_level_delta),
+                    "gg_max_cost": float(gg_max_cost),
+                    "text": text,
+                }
+                out_fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    finally:
+        if out_fp is not None:
+            out_fp.close()
+
+    print_banner()
+    console.print(table)
+    console.print(
+        Panel(
+            "\n".join(
+                [
+                    f"文件数: {len(wavs)}",
+                    f"跳过短音频(<{float(min_seconds):.1f}s): {skipped_short}",
+                    f"总 hits: {total_hits}",
+                ]
+            ),
+            title="汇总",
+        )
+    )
+
+
 def main() -> None:
     """主函数"""
     try:
