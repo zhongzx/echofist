@@ -2943,6 +2943,17 @@ def listen(
 )
 # 复盘抓样本默认策略：稳定优先（宁可漏、不可假）。提高置信度阈值，命中即落盘 WAV+JSONL；
 # 默认最多抓 3 条样本就结束，便于交付给 CW 解码组做离线复盘（流解码 vs 静态解码对比）。
+#
+# DX Summit 交付复盘（gg 静态 / cost gate=0.35，2026-06-01）：
+# - ..._21.019200MHz_dx_OM5R.wav：Pitch≈531Hz，WPM≈34.8，Cost=0.01，
+#   Text=TEST CQ NS0R TEST
+# - ..._14.012800MHz_dx_W2RQ.wav：Pitch≈594Hz，WPM≈32.8，Cost=0.17，
+#   Text=G E ETU R5A?（仍有误码）
+# - ..._28.004000MHz_dx_HB9CVQ.wav：Cost=0.41（>0.35），判定不稳定，输出为空
+#
+# 旧 MorseDecoder（包络+阈值）在短 chunk + 干扰下易把噪声切成最短字符（E/I/T）；
+# 当前主流程流解码已切换为 gg 流式（GgMorseStreamDecoder，cost<=0.35 才出字），
+# 请用同一 server/freq 做流式对比验证（OM5R 预期可稳定出现 TEST CQ NS0R TEST）。
 @click.option(
     "--min-confidence",
     type=float,
