@@ -37,6 +37,11 @@ try:
     from echofist import __version__
     from echofist.config import load_config
     from echofist.core.audio_playback import AudioPlayer
+    from echofist.core.dxsummit import (
+        DxSummitError,
+        fetch_dxsummit_spots,
+        pick_frequency_candidates_mhz,
+    )
     from echofist.core.kiwi_client import (
         KiwiReachabilityResult,
         KiwiSDRClient,
@@ -1885,6 +1890,295 @@ async def listen_mode(
     )
 
 
+async def dx_hotlisten_mode(
+    *,
+    servers: tuple[str, ...],
+    password: str,
+    ident_user: str | None,
+    bandwidth: int,
+    play_audio: bool,
+    audio_gain: float,
+    with_default_servers: bool,
+    with_registry: bool,
+    registry_target: int,
+    precheck_concurrency: int,
+    precheck_timeout: float,
+    precheck_verify_http: bool,
+    precheck_fetch_status: bool,
+    learn: bool,
+    max_store: int,
+    dx_call: str | None,
+    band: str | None,
+    modes: str,
+    spots_limit: int,
+    poll_seconds: float,
+    max_freqs: int,
+    dwell_seconds: float,
+    total_seconds: float,
+    min_confidence: float,
+) -> None:
+    registry: KiwiSourceRegistry | None = None
+    candidates: list[str] = []
+    best: KiwiReachabilityResult | None = None
+    try:
+        if with_registry or learn:
+            try:
+                registry = KiwiSourceRegistry()
+            except Exception:
+                registry = None
+        if with_registry and registry is not None:
+            candidates.extend(registry.pick_servers(target=registry_target))
+        if with_default_servers:
+            candidates.extend(_default_server_candidates())
+        candidates.extend(list(servers))
+
+        seen: set[str] = set()
+        server_candidates: list[str] = []
+        for s in candidates:
+            text = str(s).strip()
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            server_candidates.append(text)
+
+        if not server_candidates:
+            raise click.ClickException("没有可用的候选电台")
+
+        scan_results = await scan_kiwi_reachability(
+            server_candidates,
+            concurrency=precheck_concurrency,
+            timeout_seconds=precheck_timeout,
+            verify_http=precheck_verify_http,
+            fetch_status=precheck_fetch_status,
+        )
+        if learn and registry is not None:
+            registry.record_scans(scan_results, max_total=max_store)
+
+        ok = []
+        for r in scan_results:
+            if not r.tcp_ok:
+                continue
+            if (
+                precheck_fetch_status
+                and r.status_ok
+                and r.users is not None
+                and r.users_max is not None
+                and int(r.users) >= int(r.users_max)
+            ):
+                continue
+            ok.append(r)
+        if not ok:
+            ok = [r for r in scan_results if r.tcp_ok]
+        if not ok:
+            raise click.ClickException("候选电台全部不可达")
+
+        ok.sort(
+            key=lambda r: (
+                r.latency_ms is None,
+                float(r.latency_ms or 10_000.0),
+                r.server,
+            )
+        )
+        best = ok[0]
+
+        users_text = "?"
+        if best.users is not None and best.users_max is not None:
+            users_text = f"{best.users}/{best.users_max}"
+        latency_text = "?"
+        if best.latency_ms is not None:
+            latency_text = f"{best.latency_ms:.1f}"
+        console.print(
+            Panel(
+                "\n".join(
+                    [
+                        f"候选数: {len(server_candidates)}",
+                        f"选择: {best.server}",
+                        f"延迟(ms): {latency_text}",
+                        f"用户数: {users_text}",
+                        "模式: CW",
+                        f"带宽: {bandwidth} Hz",
+                        f"DX Call: {str(dx_call).strip() if dx_call else '-'}",
+                        f"Band: {str(band).strip() if band else '-'}",
+                        f"Spot modes: {str(modes).strip()}",
+                        f"poll: {poll_seconds:.1f}s  max_freqs={int(max_freqs)}",
+                        f"dwell: {dwell_seconds:.1f}s  total: {total_seconds:.1f}s",
+                        f"min_conf: {min_confidence:.2f}",
+                        f"播放: {'是' if play_audio else '否'}",
+                    ]
+                ),
+                title="Hotlisten (DXSummit) 计划",
+                border_style="cyan",
+            )
+        )
+    finally:
+        if registry is not None:
+            registry.close()
+
+    if best is None:
+        raise click.ClickException("未能选择可用电台")
+
+    client = KiwiSDRClient(best.server, password=password, ident_user=ident_user)
+    decoder = MorseDecoder()
+    player: AudioPlayer | None = None
+    try:
+        await client.connect()
+        await client.set_mode("cw")
+        await client.set_bandwidth(bandwidth)
+        await client.start_audio_stream()
+
+        if play_audio:
+            player = AudioPlayer(
+                input_rate=decoder.sample_rate,
+                gain=audio_gain,
+            )
+            player.start()
+
+        start = time.monotonic()
+        next_poll_at = 0.0
+        freq_queue: deque[int] = deque()
+        spot_by_hz: dict[int, Any] = {}
+        poll_errors = 0
+
+        while True:
+            now = time.monotonic()
+            if now - start >= float(total_seconds):
+                break
+
+            if (not freq_queue) or now >= float(next_poll_at):
+                try:
+                    spots = await fetch_dxsummit_spots(
+                        dx_call=dx_call,
+                        band=band,
+                        modes=str(modes).strip(),
+                        limit=int(spots_limit),
+                        timeout_seconds=8.0,
+                        user_agent="EchoFist",
+                    )
+                    freqs_mhz = pick_frequency_candidates_mhz(
+                        spots,
+                        max_freqs=int(max_freqs),
+                    )
+                    freq_queue.clear()
+                    spot_by_hz.clear()
+                    for s in spots:
+                        hz = int(round(float(s.frequency_mhz) * 1_000_000.0))
+                        if hz not in spot_by_hz:
+                            spot_by_hz[hz] = s
+                    for f_mhz in freqs_mhz:
+                        hz = int(round(float(f_mhz) * 1_000_000.0))
+                        freq_queue.append(int(hz))
+                    if not freq_queue:
+                        console.print(
+                            f"[dim]dxsummit: 暂无可用 spots（dx={dx_call or '-'} "
+                            f"band={band or '-'} modes={modes})[/dim]"
+                        )
+                    poll_errors = 0
+                except DxSummitError as e:
+                    poll_errors += 1
+                    console.print(f"[dim]dxsummit: {e}[/dim]")
+                except Exception as e:
+                    poll_errors += 1
+                    console.print(f"[dim]dxsummit: {type(e).__name__}: {e}[/dim]")
+
+                backoff = float(poll_seconds)
+                if poll_errors >= 3:
+                    backoff = max(backoff, 40.0)
+                next_poll_at = time.monotonic() + backoff
+
+                if not freq_queue:
+                    await asyncio.sleep(0.8)
+                    continue
+
+            tuned_hz = int(freq_queue.popleft())
+            tuned_mhz = float(tuned_hz) / 1_000_000.0
+            try:
+                await client.set_frequency(float(tuned_mhz))
+                if player is not None:
+                    player.clear()
+            except Exception as e:
+                console.print(f"[dim]tune failed: {tuned_mhz:.6f} ({e})[/dim]")
+                await asyncio.sleep(0.2)
+                continue
+
+            warm_until = time.monotonic() + 0.45
+            while time.monotonic() < warm_until:
+                _ = await client.get_audio_chunk(timeout_seconds=0.05)
+                await asyncio.sleep(0)
+
+            dwell_start = time.monotonic()
+            dwell_deadline = dwell_start + float(dwell_seconds)
+            chunks = 0
+            timeouts = 0
+            decoded_hits = 0
+            max_conf = 0.0
+            pieces: list[str] = []
+
+            while (
+                time.monotonic() < dwell_deadline
+                and time.monotonic() - start < float(total_seconds)
+            ):
+                audio_data = await client.get_audio_chunk(timeout_seconds=0.5)
+                if audio_data is None:
+                    timeouts += 1
+                    if client.get_last_audio_age_seconds() >= 12.0:
+                        break
+                    await asyncio.sleep(0.01)
+                    continue
+
+                drained = client.drain_audio_chunks(max_chunks=8)
+                if drained:
+                    drained.insert(0, audio_data)
+                    audio_data = drained[-1]
+                else:
+                    drained = [audio_data]
+
+                if player is not None:
+                    for chunk in drained:
+                        player.feed(chunk)
+
+                chunks += len(drained)
+                decoded_text, confidence = decoder.decode(audio_data)
+                if decoded_text and float(confidence) >= float(min_confidence):
+                    decoded_hits += 1
+                    max_conf = max(float(max_conf), float(confidence))
+                    pieces.append(str(decoded_text))
+
+                await asyncio.sleep(0)
+
+            spot = spot_by_hz.get(tuned_hz)
+            spot_prefix = "-"
+            spot_info = "-"
+            spot_time = "-"
+            if spot is not None:
+                spot_time = str(getattr(spot, "utc_hhmm", "-") or "-")
+                spot_prefix = str(getattr(spot, "dx_call", "-") or "-")
+                raw_info = str(getattr(spot, "info", "-") or "-").strip()
+                spot_info = raw_info[:48] + ("…" if len(raw_info) > 48 else "")
+
+            text = " ".join(" ".join(pieces).split())
+            text_snip = text[:80] + ("…" if len(text) > 80 else "")
+            elapsed = time.monotonic() - start
+            console.print(
+                f"[{elapsed:6.1f}s] {spot_time} "
+                f"{tuned_mhz:9.6f}MHz "
+                f"dx={spot_prefix:>10} "
+                f"hits={decoded_hits:>3} "
+                f"conf={max_conf:>4.2f} "
+                f"chunks={chunks:>4} "
+                f"to={timeouts:>2} "
+                f"info={spot_info} "
+                f"text={text_snip}"
+            )
+
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        if player is not None:
+            player.stop()
+
+
 async def qso_mode(
     server: str,
     freq: float,
@@ -2269,6 +2563,194 @@ def listen(
             precheck_fetch_status=precheck_fetch_status,
             learn=learn,
             max_store=max_store,
+        )
+    )
+
+
+@cli.command("hotlisten")
+@click.option(
+    "--server",
+    "-s",
+    multiple=True,
+    default=(),
+    help="KiwiSDR服务器地址（可重复多次，按顺序作为候选）",
+)
+@click.option("--password", "-p", default="", help="服务器密码（如有）")
+@click.option("--user", "-u", default=None, help="显示在服务器上的用户标识")
+@click.option(
+    "--bandwidth", "-b", type=int, default=500, show_default=True, help="带宽 (Hz)"
+)
+@click.option("--play-audio", is_flag=True, help="播放接收到的音频到默认输出设备")
+@click.option(
+    "--audio-gain",
+    type=float,
+    default=0.4,
+    show_default=True,
+    help="播放音量增益 (0-2)",
+)
+@click.option(
+    "--with-default-servers/--no-default-servers",
+    default=True,
+    help="是否附加内置候选服务器列表",
+)
+@click.option(
+    "--with-registry/--no-with-registry",
+    default=True,
+    help="是否附加本地注册表中的候选源",
+)
+@click.option(
+    "--registry-target",
+    type=click.IntRange(1, 200),
+    default=50,
+    show_default=True,
+    help="从注册表挑选的目标数量",
+)
+@click.option(
+    "--precheck-concurrency",
+    type=click.IntRange(1, 10),
+    default=5,
+    show_default=True,
+    help="预检并发量（推荐 5，上限 10）",
+)
+@click.option(
+    "--precheck-timeout",
+    type=float,
+    default=1.2,
+    show_default=True,
+    help="预检单个目标超时（秒）",
+)
+@click.option(
+    "--precheck-verify-http/--no-precheck-verify-http",
+    default=True,
+    help="预检时是否请求 /VER",
+)
+@click.option(
+    "--precheck-fetch-status/--no-precheck-fetch-status",
+    default=True,
+    help="预检时是否请求 /status 并跳过满员电台",
+)
+@click.option(
+    "--learn/--no-learn",
+    default=True,
+    help="是否把预检结果写入本地注册表（用于增量积累与淘汰）",
+)
+@click.option(
+    "--max-store",
+    type=click.IntRange(50, 1000),
+    default=1000,
+    show_default=True,
+    help="注册表总量上限",
+)
+@click.option("--dx-call", type=str, default=None, help="仅跟踪指定 DX 呼号（可选）")
+@click.option(
+    "--band",
+    type=click.Choice(["40m", "20m", "17m", "15m", "12m", "10m"]),
+    default=None,
+    help="频段预设（可选）",
+)
+@click.option(
+    "--modes",
+    type=str,
+    default="CW",
+    show_default=True,
+    help="DXSummit include_modes 参数（例如 CW 或 CW,RTTY）",
+)
+@click.option(
+    "--spots-limit",
+    type=click.IntRange(1, 100),
+    default=30,
+    show_default=True,
+    help="每次拉取的 spots 数量上限",
+)
+@click.option(
+    "--poll-seconds",
+    type=float,
+    default=20.0,
+    show_default=True,
+    help="拉取 spots 的周期（秒）",
+)
+@click.option(
+    "--max-freqs",
+    type=click.IntRange(1, 30),
+    default=10,
+    show_default=True,
+    help="每轮最多尝试的频点数",
+)
+@click.option(
+    "--dwell-seconds",
+    type=float,
+    default=12.0,
+    show_default=True,
+    help="每个频点停留时长（秒）",
+)
+@click.option(
+    "--total-seconds",
+    type=float,
+    default=180.0,
+    show_default=True,
+    help="总运行时长（秒）",
+)
+@click.option(
+    "--min-confidence",
+    type=float,
+    default=0.75,
+    show_default=True,
+    help="认为是有效解码的最小置信度阈值",
+)
+def hotlisten(
+    server: tuple[str, ...],
+    password: str,
+    user: str | None,
+    bandwidth: int,
+    play_audio: bool,
+    audio_gain: float,
+    with_default_servers: bool,
+    with_registry: bool,
+    registry_target: int,
+    precheck_concurrency: int,
+    precheck_timeout: float,
+    precheck_verify_http: bool,
+    precheck_fetch_status: bool,
+    learn: bool,
+    max_store: int,
+    dx_call: str | None,
+    band: str | None,
+    modes: str,
+    spots_limit: int,
+    poll_seconds: float,
+    max_freqs: int,
+    dwell_seconds: float,
+    total_seconds: float,
+    min_confidence: float,
+) -> None:
+    """DXSummit 热点导航式监听：按 spots 频点轮询并实时 CW 解码（稳定优先）"""
+    print_banner()
+    asyncio.run(
+        dx_hotlisten_mode(
+            servers=server,
+            password=password,
+            ident_user=user,
+            bandwidth=int(bandwidth),
+            play_audio=bool(play_audio),
+            audio_gain=float(audio_gain),
+            with_default_servers=bool(with_default_servers),
+            with_registry=bool(with_registry),
+            registry_target=int(registry_target),
+            precheck_concurrency=int(precheck_concurrency),
+            precheck_timeout=float(precheck_timeout),
+            precheck_verify_http=bool(precheck_verify_http),
+            precheck_fetch_status=bool(precheck_fetch_status),
+            learn=bool(learn),
+            max_store=int(max_store),
+            dx_call=dx_call,
+            band=band,
+            modes=str(modes),
+            spots_limit=int(spots_limit),
+            poll_seconds=float(poll_seconds),
+            max_freqs=int(max_freqs),
+            dwell_seconds=float(dwell_seconds),
+            total_seconds=float(total_seconds),
+            min_confidence=float(min_confidence),
         )
     )
 
