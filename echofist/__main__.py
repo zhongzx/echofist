@@ -3079,6 +3079,197 @@ def hotlisten(
     )
 
 
+@cli.command("replay-hits")
+@click.option(
+    "--jsonl",
+    type=click.Path(exists=True, dir_okay=False, path_type=str),
+    default="recordings_hotlisten/hotlisten_hits.jsonl",
+    show_default=True,
+    help="hotlisten 命中记录（JSONL，字段含 wav 路径）",
+)
+@click.option(
+    "--wav",
+    "wavs",
+    multiple=True,
+    default=(),
+    help="直接指定 wav 路径（可重复；指定后将忽略 --jsonl）",
+)
+@click.option(
+    "--limit",
+    type=click.IntRange(1, 999),
+    default=3,
+    show_default=True,
+    help="最多复跑多少条 wav（用于快速对比验证）",
+)
+@click.option(
+    "--chunk-ms",
+    type=float,
+    default=40.0,
+    show_default=True,
+    help="模拟流式输入的 chunk 大小（毫秒）",
+)
+@click.option(
+    "--realtime/--no-realtime",
+    default=False,
+    show_default=True,
+    help="是否按真实时间 sleep，模拟实时流式（默认快速跑完）",
+)
+@click.option(
+    "--play-audio/--no-play-audio",
+    default=False,
+    show_default=True,
+    help="是否播放 wav 音频（更贴近在线听感；建议同时开启 --realtime）",
+)
+@click.option(
+    "--audio-gain",
+    type=float,
+    default=0.4,
+    show_default=True,
+    help="播放音量增益 (0-2)",
+)
+@click.option(
+    "--min-confidence",
+    type=float,
+    default=0.9,
+    show_default=True,
+    help="认为是有效输出的最小置信度阈值",
+)
+@click.option(
+    "--trace/--no-trace",
+    default=False,
+    show_default=True,
+    help="是否打印每次 chunk 的解码输出（用于对比流式行为；可能较刷屏）",
+)
+def replay_hits(
+    jsonl: str,
+    wavs: tuple[str, ...],
+    limit: int,
+    chunk_ms: float,
+    realtime: bool,
+    play_audio: bool,
+    audio_gain: float,
+    min_confidence: float,
+    trace: bool,
+) -> None:
+    """用“流式喂入”的方式复跑保存下来的 WAV（尽可能模拟在线 chunk 行为）。"""
+    import json
+    import math
+
+    from echofist.core.audio_io import read_wav_pcm16_mono, resample_audio_mono
+    from echofist.core.morse_decoder import MorseDecoder
+
+    print_banner()
+
+    wav_paths: list[str] = []
+    if wavs:
+        wav_paths = [str(x) for x in wavs if str(x).strip()]
+    else:
+        raw = Path(str(jsonl)).read_text(encoding="utf-8")
+        for line in raw.splitlines():
+            text = str(line).strip()
+            if not text:
+                continue
+            obj = json.loads(text)
+            wav_path = str(obj.get("wav", "")).strip()
+            if wav_path:
+                wav_paths.append(wav_path)
+
+    if not wav_paths:
+        raise click.ClickException("没有找到任何 wav 条目（请检查 --jsonl 或 --wav）")
+
+    lim = int(limit)
+    wav_paths = wav_paths[:lim]
+
+    for wav_path in wav_paths:
+        sr, samples = read_wav_pcm16_mono(wav_path)
+        sr_i = int(sr)
+        if sr_i <= 0:
+            raise click.ClickException(f"无效采样率: {sr}")
+        if samples.size == 0:
+            console.print(f"[dim]skip empty wav: {wav_path}[/dim]")
+            continue
+
+        decoder = MorseDecoder()
+        target_sr = int(decoder.sample_rate)
+        if target_sr <= 0:
+            raise click.ClickException(f"无效解码采样率: {target_sr}")
+
+        if sr_i != target_sr:
+            samples = resample_audio_mono(
+                samples,
+                in_rate=sr_i,
+                out_rate=target_sr,
+            )
+            sr_i = target_sr
+
+        chunk_n = int(round(float(chunk_ms) / 1000.0 * float(sr_i)))
+        chunk_n = max(1, int(chunk_n))
+
+        player: AudioPlayer | None = None
+        if play_audio:
+            realtime = True
+            player = AudioPlayer(
+                input_rate=sr_i,
+                gain=float(audio_gain),
+            )
+            player.start()
+
+        hits = 0
+        max_conf = 0.0
+        pieces: list[str] = []
+        time_offset_s = 0.0
+        last_print_at = -1.0
+        for i in range(0, int(samples.size), int(chunk_n)):
+            chunk = samples[i : i + int(chunk_n)]
+            if chunk.size == 0:
+                break
+            if player is not None:
+                player.feed(chunk)
+
+            decoded_text, conf = decoder.decode(chunk, time_offset=time_offset_s)
+            if decoded_text and float(conf) >= float(min_confidence):
+                hits += 1
+                max_conf = max(float(max_conf), float(conf))
+                pieces.append(str(decoded_text))
+
+            if trace:
+                now_s = float(i) / float(sr_i)
+                should_print = bool(decoded_text) or (
+                    (not math.isfinite(last_print_at)) or (now_s - last_print_at) >= 1.0
+                )
+                if should_print:
+                    last_print_at = now_s
+                    console.print(
+                        f"[dim]t={now_s:6.2f}s conf={float(conf):.2f} "
+                        f"text={decoded_text or '-'}[/dim]"
+                    )
+
+            time_offset_s += float(chunk.size) / float(sr_i)
+            if realtime:
+                time.sleep(float(chunk.size) / float(sr_i))
+
+        if player is not None:
+            player.stop()
+
+        merged = " ".join(" ".join(pieces).split())
+        console.print(
+            Panel(
+                "\n".join(
+                    [
+                        f"wav: {wav_path}",
+                        f"sample_rate: {sr_i}",
+                        f"chunk_ms: {float(chunk_ms):.1f}  chunk_n: {int(chunk_n)}",
+                        f"min_confidence: {float(min_confidence):.2f}",
+                        f"hits: {int(hits)}  max_conf: {float(max_conf):.2f}",
+                        f"text: {merged or '-'}",
+                    ]
+                ),
+                title="Replay Hits (stream-like)",
+                border_style="cyan",
+            )
+        )
+
+
 @cli.command()
 @click.option("--list", "-l", is_flag=True, help="列出可用的KiwiSDR服务器")
 def servers(list: bool) -> None:
