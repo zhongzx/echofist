@@ -331,34 +331,36 @@ class Ip2GeoDatabase:
         )
 
         total = 0
-        cur.execute("BEGIN")
         try:
-            for chunk in _iter_chunks(inserts, chunk_size=int(chunk_size)):
-                cur.executemany(
-                    """
-                    INSERT INTO ip_ranges(
-                      ip_from, ip_to, country_code, country_name, region, city,
-                      latitude, longitude, source, updated_ts
+            cur.execute("BEGIN")
+            try:
+                for chunk in _iter_chunks(inserts, chunk_size=int(chunk_size)):
+                    cur.executemany(
+                        """
+                        INSERT INTO ip_ranges(
+                          ip_from, ip_to, country_code, country_name, region, city,
+                          latitude, longitude, source, updated_ts
+                        )
+                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        chunk,
                     )
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    chunk,
-                )
-                total += len(chunk)
-                if progress_callback is not None:
-                    progress_callback(int(total))
+                    total += len(chunk)
+                    if progress_callback is not None:
+                        progress_callback(int(total))
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        finally:
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ip_ranges_ip_to ON ip_ranges(ip_to)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ip_ranges_source_ip_to "
+                "ON ip_ranges(source, ip_to)"
+            )
             self._conn.commit()
-        except Exception:
-            self._conn.rollback()
-            raise
-        cur.execute(
-            "CREATE INDEX IF NOT EXISTS idx_ip_ranges_ip_to ON ip_ranges(ip_to)"
-        )
-        cur.execute(
-            "CREATE INDEX IF NOT EXISTS idx_ip_ranges_source_ip_to "
-            "ON ip_ranges(source, ip_to)"
-        )
-        self._conn.commit()
         return int(total)
 
     def lookup_ipv4(self, ip: str, *, source: str | None = None) -> IpGeoRecord | None:
