@@ -49,13 +49,23 @@ def test_clean_and_extract_qso_is_stubbed() -> None:
 
 def test_semantic_stream_processor_emits_qsos_incrementally() -> None:
     raw = _read_test_raw_rx_text()
-    proc = SemanticStreamProcessor(keep_last_lines=8)
+    proc = SemanticStreamProcessor(
+        rx_window_chars=96,
+        stable_emits=2,
+        boundary_guard_chars=3,
+    )
     events = []
+    stream = ""
+    emit = 0
     for line in raw.splitlines():
-        line = line.strip()
-        if not line:
+        s = line.strip()
+        if not s:
             continue
-        events.extend(proc.feed(line))
+        stream += s + " "
+        emit += 1
+        offset_end = len(stream)
+        rx = stream[-96:]
+        events.extend(proc.feed(f"emit={emit} offset_end={offset_end} rx={rx!r}"))
     qsos = [ev.qso for ev in events]
     assert any(
         qso.get("callsign") == "BY8AC" and qso.get("zone") == "32" for qso in qsos

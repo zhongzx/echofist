@@ -46,7 +46,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--decode-freq-max-hz", type=float, default=1200.0)
     p.add_argument("--calibrate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--calibrate-seconds", type=float, default=12.0)
-    p.add_argument("--keep-last-lines", type=int, default=8)
+    p.add_argument("--rx-window-chars", type=int, default=96)
+    p.add_argument("--emit-step-chars", type=int, default=16)
+    p.add_argument("--stable-emits", type=int, default=2)
+    p.add_argument("--boundary-guard-chars", type=int, default=3)
     p.add_argument("--realtime", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--show-rx", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--show-qso", action=argparse.BooleanOptionalAction, default=True)
@@ -156,7 +159,12 @@ def _emit_and_process(
         if show_qso:
             print(
                 json.dumps(
-                    {"t_s": ev.t_s, "emit": ev.emit, "qso": ev.qso},
+                    {
+                        "t_s": ev.t_s,
+                        "emit": ev.emit,
+                        "offset_end": ev.offset_end,
+                        "qso": ev.qso,
+                    },
                     indent=2,
                     ensure_ascii=False,
                 ),
@@ -164,29 +172,29 @@ def _emit_and_process(
             )
 
 
-def _drain_window(
+def _emit_sliding_window(
     *,
-    window: str,
+    stream: str,
+    window_chars: int,
+    offset_end: int,
+    emit: int,
     time_s: float,
-    emit_windows: int,
     semantic: SemanticStreamProcessor,
     qsos: list[dict[str, str]],
     show_rx: bool,
     show_qso: bool,
-) -> tuple[str, int]:
-    while len(window) >= 32:
-        emit_windows += 1
-        head = window[:32]
-        line = f"{float(time_s):7.1f}s emit={emit_windows} rx={head!r}"
-        _emit_and_process(
-            line=line,
-            semantic=semantic,
-            qsos=qsos,
-            show_rx=show_rx,
-            show_qso=show_qso,
-        )
-        window = window[32:]
-    return window, emit_windows
+) -> None:
+    k = max(1, int(window_chars))
+    off = max(0, int(offset_end))
+    rx = stream[max(0, off - k) : off]
+    line = f"{float(time_s):7.1f}s emit={int(emit)} offset_end={off} rx={rx!r}"
+    _emit_and_process(
+        line=line,
+        semantic=semantic,
+        qsos=qsos,
+        show_rx=show_rx,
+        show_qso=show_qso,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -224,10 +232,17 @@ def main(argv: list[str] | None = None) -> int:
         decode_freq_max_hz=float(args.decode_freq_max_hz),
     )
 
-    semantic = SemanticStreamProcessor(keep_last_lines=int(args.keep_last_lines))
+    semantic = SemanticStreamProcessor(
+        rx_window_chars=int(args.rx_window_chars),
+        stable_emits=int(args.stable_emits),
+        boundary_guard_chars=int(args.boundary_guard_chars),
+    )
     qsos: list[dict[str, str]] = []
-    window = ""
-    emit_windows = 0
+    stream = ""
+    emit = 0
+    last_emitted_offset = 0
+    step = max(1, int(args.emit_step_chars))
+    k = max(1, int(args.rx_window_chars))
 
     started_at = time.monotonic()
     fed_s = 0.0
@@ -248,25 +263,51 @@ def main(argv: list[str] | None = None) -> int:
         if not text:
             continue
 
-        window += text
-        window, emit_windows = _drain_window(
-            window=window,
-            time_s=float(i) / float(sr_i),
-            emit_windows=emit_windows,
-            semantic=semantic,
-            qsos=qsos,
-            show_rx=bool(args.show_rx),
-            show_qso=bool(args.show_qso),
-        )
+        stream += text
+        t_s = float(i) / float(sr_i)
+        while last_emitted_offset + step <= len(stream):
+            last_emitted_offset += step
+            emit += 1
+            _emit_sliding_window(
+                stream=stream,
+                window_chars=k,
+                offset_end=last_emitted_offset,
+                emit=emit,
+                time_s=t_s,
+                semantic=semantic,
+                qsos=qsos,
+                show_rx=bool(args.show_rx),
+                show_qso=bool(args.show_qso),
+            )
 
     tail = decoder.flush(tail_s=0.6)
     tail_text = _normalize_piece(str(tail.text))
     if tail_text:
-        window += tail_text
-        window, emit_windows = _drain_window(
-            window=window,
+        stream += tail_text
+        while last_emitted_offset + step <= len(stream):
+            last_emitted_offset += step
+            emit += 1
+            _emit_sliding_window(
+                stream=stream,
+                window_chars=k,
+                offset_end=last_emitted_offset,
+                emit=emit,
+                time_s=fed_s,
+                semantic=semantic,
+                qsos=qsos,
+                show_rx=bool(args.show_rx),
+                show_qso=bool(args.show_qso),
+            )
+
+    if last_emitted_offset < len(stream):
+        last_emitted_offset = len(stream)
+        emit += 1
+        _emit_sliding_window(
+            stream=stream,
+            window_chars=k,
+            offset_end=last_emitted_offset,
+            emit=emit,
             time_s=fed_s,
-            emit_windows=emit_windows,
             semantic=semantic,
             qsos=qsos,
             show_rx=bool(args.show_rx),
