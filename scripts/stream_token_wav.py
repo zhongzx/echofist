@@ -7,7 +7,7 @@ import time
 
 from echofist.core.audio_io import read_wav_pcm16_mono
 from echofist.core.morse_decoder import GgMorseStreamDecoder, gg_decode_mono
-from echofist.core.semantic_processor import TokenExtractor
+from echofist.core.token_extractor import TokenExtractor
 
 
 def _normalize_piece(raw: str) -> str:
@@ -36,7 +36,7 @@ def _normalize_piece(raw: str) -> str:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="stream_semantic_wav")
+    p = argparse.ArgumentParser(prog="stream_token_wav")
     p.add_argument("--wav", required=True)
     p.add_argument("--chunk-ms", type=float, default=40.0)
     p.add_argument("--decode-max-cost", type=float, default=0.45)
