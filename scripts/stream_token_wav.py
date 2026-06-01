@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
 import time
 
@@ -158,6 +159,20 @@ def _maybe_sleep_realtime(
         time.sleep(min(0.25, float(delay)))
 
 
+def _safe_print(text: str, *, file) -> None:
+    try:
+        print(text, file=file, flush=True)
+    except BrokenPipeError:
+        raise SystemExit(0) from None
+
+
+def _safe_print_json(payload: object) -> None:
+    try:
+        print(json.dumps(payload, indent=2, ensure_ascii=False), flush=True)
+    except BrokenPipeError:
+        raise SystemExit(0) from None
+
+
 def _emit_and_process(
     *,
     line: str,
@@ -179,60 +194,45 @@ def _emit_and_process(
             in_window = False
 
     if show_rx and in_window:
-        print(line, file=sys.stderr, flush=True)
+        _safe_print(line, file=sys.stderr)
     events = semantic.feed(line)
     for ev in events:
         if ev.kind == "TOKENS":
             if show_tokens and in_window:
-                print(
-                    json.dumps(
-                        {
-                            "type": ev.kind,
-                            "t_s": ev.t_s,
-                            "emit": ev.emit,
-                            "offset_end": ev.offset_end,
-                            "tokens": ev.tokens,
-                        },
-                        indent=2,
-                        ensure_ascii=False,
-                    ),
-                    flush=True,
+                _safe_print_json(
+                    {
+                        "type": ev.kind,
+                        "t_s": ev.t_s,
+                        "emit": ev.emit,
+                        "offset_end": ev.offset_end,
+                        "tokens": ev.tokens,
+                    }
                 )
             continue
         if ev.kind == "QSO_LOG":
             if in_window:
                 qsos.append(ev.qso)
             if show_qso and in_window:
-                print(
-                    json.dumps(
-                        {
-                            "type": ev.kind,
-                            "t_s": ev.t_s,
-                            "emit": ev.emit,
-                            "offset_end": ev.offset_end,
-                            "qso": ev.qso,
-                        },
-                        indent=2,
-                        ensure_ascii=False,
-                    ),
-                    flush=True,
-                )
-            continue
-        if show_qso and in_window:
-            print(
-                json.dumps(
+                _safe_print_json(
                     {
                         "type": ev.kind,
                         "t_s": ev.t_s,
                         "emit": ev.emit,
                         "offset_end": ev.offset_end,
-                        "callsign": ev.callsign,
-                        "entity": ev.entity,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                ),
-                flush=True,
+                        "qso": ev.qso,
+                    }
+                )
+            continue
+        if show_qso and in_window:
+            _safe_print_json(
+                {
+                    "type": ev.kind,
+                    "t_s": ev.t_s,
+                    "emit": ev.emit,
+                    "offset_end": ev.offset_end,
+                    "callsign": ev.callsign,
+                    "entity": ev.entity,
+                }
             )
 
 
@@ -271,6 +271,8 @@ def _emit_sliding_window(
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     args = _build_parser().parse_args(argv)
 
     sr, samples = read_wav_pcm16_mono(args.wav)

@@ -505,7 +505,7 @@ def _extract_tokens_payload(*, rx: str, offset_end: int | None) -> list[TokenPay
         semantic = _classify_token_semantic(t.token)
         entity: str | None = None
         if semantic is not None and semantic["role"] in {"CALLSIGN", "FRAGMENT"}:
-            entity = detect_dxcc_entity(t.token)
+            entity = _safe_detect_entity(t.token)
         abs_start: int | None
         abs_end: int | None
         if base is None:
@@ -553,17 +553,113 @@ def _classify_token_semantic(token: str) -> TokenSemantic | None:
     if _is_zone_token(token):
         return {"role": "EXCHANGE", "sub_role": "CQ_ZONE", "confidence": 0.6}
 
-    if _is_callsign_shape(token) and detect_dxcc_entity(token) is not None:
-        return {"role": "CALLSIGN", "sub_role": "FULL_CALLSIGN", "confidence": 0.98}
+    if _is_callsign_shape(token):
+        entity = _safe_detect_entity(token)
+        if entity is not None:
+            return {
+                "role": "CALLSIGN",
+                "sub_role": "FULL_CALLSIGN",
+                "confidence": 0.98,
+            }
+        return {
+            "role": "CALLSIGN",
+            "sub_role": "FULL_CALLSIGN",
+            "confidence": 0.75,
+        }
 
-    if (
-        token.isalnum()
-        and 2 <= len(token) <= 3
-        and detect_dxcc_entity(token) is not None
-    ):
+    if _is_prefix_fragment_candidate(token) and _safe_detect_entity(token) is not None:
         return {"role": "FRAGMENT", "sub_role": "PREFIX_MATCH", "confidence": 0.7}
 
     return None
+
+
+_USA_PREFIX_RE = re.compile(r"^(?:K|N|W|A[A-L])")
+
+
+def _safe_detect_entity(callsign: str) -> str | None:
+    token = normalize_callsign_token(callsign)
+    if not token:
+        return None
+
+    entity = detect_dxcc_entity(token)
+    if entity is None:
+        return None
+
+    if entity == "United States of America" and _USA_PREFIX_RE.match(token) is None:
+        return None
+
+    if entity == "European Russia":
+        ru = _refine_russia_entity(token)
+        if ru is not None:
+            return ru
+
+    return entity
+
+
+def _refine_russia_entity(callsign: str) -> str | None:
+    token = normalize_callsign_token(callsign)
+    if not token:
+        return None
+    if not (
+        token.startswith("UA")
+        or token.startswith("UB")
+        or token.startswith("UC")
+        or token.startswith("UD")
+        or token.startswith("UE")
+        or token.startswith("UF")
+        or token.startswith("UG")
+        or token.startswith("UH")
+        or token.startswith("UI")
+        or token.startswith("RA")
+        or token.startswith("RB")
+        or token.startswith("RC")
+        or token.startswith("RD")
+        or token.startswith("RE")
+        or token.startswith("RF")
+        or token.startswith("RG")
+        or token.startswith("RH")
+        or token.startswith("RI")
+        or token.startswith("RJ")
+        or token.startswith("RK")
+        or token.startswith("RL")
+        or token.startswith("RM")
+        or token.startswith("RN")
+        or token.startswith("RO")
+        or token.startswith("RP")
+        or token.startswith("RQ")
+        or token.startswith("RR")
+        or token.startswith("RS")
+        or token.startswith("RT")
+        or token.startswith("RU")
+        or token.startswith("RV")
+        or token.startswith("RW")
+        or token.startswith("RX")
+        or token.startswith("RY")
+        or token.startswith("RZ")
+    ):
+        return None
+
+    digit = next((ch for ch in token if ch.isdigit()), None)
+    if digit is None:
+        return None
+    if digit in {"0", "8", "9"}:
+        return "Asiatic Russia"
+    return "European Russia"
+
+
+def _is_prefix_fragment_candidate(token: str) -> bool:
+    tok = normalize_callsign_token(token)
+    if not tok:
+        return False
+    if not tok.isalnum():
+        return False
+    if len(tok) == 1:
+        return False
+    if len(tok) == 2:
+        return True
+    if len(tok) == 3:
+        return any(ch.isdigit() for ch in tok)
+    return False
 
 
 def _extract_qso_candidates(
