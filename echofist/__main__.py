@@ -2558,6 +2558,461 @@ def version() -> None:
     print_banner()
 
 
+@cli.command("matrix-vision")
+@click.option(
+    "--seconds",
+    "-t",
+    type=float,
+    default=30.0,
+    show_default=True,
+    help="预览时长（秒）；<=0 表示持续运行直到 Ctrl-C",
+)
+@click.option(
+    "--fps",
+    type=click.IntRange(5, 30),
+    default=8,
+    show_default=True,
+    help="界面刷新率",
+)
+@click.option("--seed", type=int, default=None, help="随机种子（用于复现）")
+@click.option(
+    "--use-registry/--no-use-registry",
+    default=True,
+    show_default=True,
+    help="是否尝试使用本地注册表内容作为结晶素材",
+)
+@click.option(
+    "--rotate/--no-rotate",
+    default=True,
+    show_default=True,
+    help="是否启用字符“旋转”仿真（仅视觉效果）",
+)
+@click.option(
+    "--density",
+    type=click.FloatRange(0.1, 1.0),
+    default=0.35,
+    show_default=True,
+    help="字符密度（0.1 稀疏 - 1.0 密集）",
+)
+@click.option(
+    "--col-gap",
+    type=click.IntRange(0, 4),
+    default=1,
+    show_default=True,
+    help="列间距（字符数）",
+)
+@click.option(
+    "--gap-jitter",
+    type=click.FloatRange(0.0, 1.0),
+    default=0.6,
+    show_default=True,
+    help="列空隙抖动（0 无 - 1 强）",
+)
+@click.option(
+    "--wav",
+    type=click.Path(exists=True, dir_okay=False, path_type=str),
+    default=None,
+    help="用 WAV 样本驱动流式解码，并用实时解码结果驱动画面变化（可选）",
+)
+@click.option(
+    "--chunk-ms",
+    type=float,
+    default=40.0,
+    show_default=True,
+    help="喂给流式解码器的 chunk 大小（毫秒）",
+)
+@click.option(
+    "--realtime/--no-realtime",
+    default=True,
+    show_default=True,
+    help="是否按真实时间喂入 wav（更贴近在线流式体验）",
+)
+@click.option(
+    "--stop-on-eof/--no-stop-on-eof",
+    default=True,
+    show_default=True,
+    help="wav 播放结束后是否退出预览",
+)
+@click.option(
+    "--play-audio/--no-play-audio",
+    default=True,
+    show_default=True,
+    help="是否播放 wav 音频（需要 sounddevice + scipy）",
+)
+@click.option(
+    "--audio-gain",
+    type=float,
+    default=0.4,
+    show_default=True,
+    help="播放音量增益 (0-2)",
+)
+@click.option(
+    "--decode-max-cost",
+    type=float,
+    default=0.9,
+    show_default=True,
+    help="流式解码出字的最大 cost（越大越容易出字，也越可能不稳定）",
+)
+@click.option(
+    "--decode-freq-hz",
+    type=float,
+    default=None,
+    help="锁定解码音调频率（Hz，建议 300-900）；不填则自动估计",
+)
+@click.option(
+    "--decode-wpm",
+    type=float,
+    default=None,
+    help="锁定解码速度（WPM，建议 12-40）；不填则自动估计",
+)
+@click.option(
+    "--decode-freq-min-hz",
+    type=float,
+    default=200.0,
+    show_default=True,
+    help="自动估计音调频率的最小值（Hz）",
+)
+@click.option(
+    "--decode-freq-max-hz",
+    type=float,
+    default=1200.0,
+    show_default=True,
+    help="自动估计音调频率的最大值（Hz）",
+)
+@click.option(
+    "--calibrate/--no-calibrate",
+    default=True,
+    show_default=True,
+    help="是否用 wav 前几秒做一次离线校准（用于锁定 pitch/wpm，提升稳定性）",
+)
+@click.option(
+    "--calibrate-seconds",
+    type=float,
+    default=6.0,
+    show_default=True,
+    help="离线校准使用的音频时长（秒）",
+)
+def matrix_vision(
+    seconds: float,
+    fps: int,
+    seed: int | None,
+    use_registry: bool,
+    rotate: bool,
+    density: float,
+    col_gap: int,
+    gap_jitter: float,
+    wav: str | None,
+    chunk_ms: float,
+    realtime: bool,
+    stop_on_eof: bool,
+    play_audio: bool,
+    audio_gain: float,
+    decode_max_cost: float,
+    decode_freq_hz: float | None,
+    decode_wpm: float | None,
+    decode_freq_min_hz: float,
+    decode_freq_max_hz: float,
+    calibrate: bool,
+    calibrate_seconds: float,
+) -> None:
+    """矩阵雨风格的 TUI 视觉预览（不影响任何业务逻辑）"""
+    print_banner()
+    from echofist.ui.matrix_vision import run_matrix_vision
+
+    if wav and play_audio:
+        realtime = True
+
+    run_matrix_vision(
+        seconds=seconds,
+        fps=fps,
+        seed=seed,
+        use_registry=use_registry,
+        rotate=rotate,
+        density=density,
+        col_gap=col_gap,
+        gap_jitter=gap_jitter,
+        wav=wav,
+        chunk_ms=chunk_ms,
+        realtime=realtime,
+        stop_on_eof=stop_on_eof,
+        play_audio=play_audio,
+        audio_gain=audio_gain,
+        decode_max_cost=decode_max_cost,
+        decode_freq_hz=decode_freq_hz,
+        decode_wpm=decode_wpm,
+        decode_freq_min_hz=decode_freq_min_hz,
+        decode_freq_max_hz=decode_freq_max_hz,
+        calibrate=calibrate,
+        calibrate_seconds=calibrate_seconds,
+    )
+
+
+@cli.command("stream-decode-wav")
+@click.option(
+    "--wav",
+    type=click.Path(exists=True, dir_okay=False, path_type=str),
+    required=True,
+    help="WAV 路径（mono + 16-bit PCM）",
+)
+@click.option(
+    "--chunk-ms",
+    type=float,
+    default=40.0,
+    show_default=True,
+    help="喂给流式解码器的 chunk 大小（毫秒）",
+)
+@click.option(
+    "--realtime/--no-realtime",
+    default=False,
+    show_default=True,
+    help="是否按真实时间喂入 wav（更贴近在线流式体验）",
+)
+@click.option(
+    "--play-audio/--no-play-audio",
+    default=False,
+    show_default=True,
+    help="是否播放 wav 音频（需要 sounddevice + scipy）",
+)
+@click.option(
+    "--audio-gain",
+    type=float,
+    default=0.4,
+    show_default=True,
+    help="播放音量增益 (0-2)",
+)
+@click.option(
+    "--decode-max-cost",
+    type=float,
+    default=0.45,
+    show_default=True,
+    help="流式解码出字的最大 cost（越大越容易出字，也越可能不稳定）",
+)
+@click.option(
+    "--decode-freq-hz",
+    type=float,
+    default=None,
+    help="锁定解码音调频率（Hz，建议 300-900）；不填则自动估计",
+)
+@click.option(
+    "--decode-wpm",
+    type=float,
+    default=None,
+    help="锁定解码速度（WPM，建议 12-40）；不填则自动估计",
+)
+@click.option(
+    "--decode-freq-min-hz",
+    type=float,
+    default=200.0,
+    show_default=True,
+    help="自动估计音调频率的最小值（Hz）",
+)
+@click.option(
+    "--decode-freq-max-hz",
+    type=float,
+    default=1200.0,
+    show_default=True,
+    help="自动估计音调频率的最大值（Hz）",
+)
+@click.option(
+    "--calibrate/--no-calibrate",
+    default=True,
+    show_default=True,
+    help="是否用 wav 前几秒做一次离线校准（用于锁定 pitch/wpm，提升稳定性）",
+)
+@click.option(
+    "--calibrate-seconds",
+    type=float,
+    default=12.0,
+    show_default=True,
+    help="离线校准使用的音频时长（秒）",
+)
+def stream_decode_wav(
+    wav: str,
+    chunk_ms: float,
+    realtime: bool,
+    play_audio: bool,
+    audio_gain: float,
+    decode_max_cost: float,
+    decode_freq_hz: float | None,
+    decode_wpm: float | None,
+    decode_freq_min_hz: float,
+    decode_freq_max_hz: float,
+    calibrate: bool,
+    calibrate_seconds: float,
+) -> None:
+    """用流式解码器复跑 WAV，并在终端打印实时解码结果（不进入 TUI）。"""
+    from echofist.core.audio_io import read_wav_pcm16_mono
+    from echofist.core.morse_decoder import GgMorseStreamDecoder, gg_decode_mono
+
+    print_banner()
+
+    def normalize_piece(raw: str) -> str:
+        s = str(raw).replace("\n", " ").replace("\r", " ").replace("\t", " ")
+        allowed = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.?$* ")
+        out: list[str] = []
+        prev_space = False
+        for ch in s:
+            if ch == " ":
+                if prev_space:
+                    continue
+                out.append(" ")
+                prev_space = True
+                continue
+            prev_space = False
+            if "a" <= ch <= "z":
+                ch = ch.upper()
+            if ch in allowed:
+                out.append(ch)
+                continue
+            if "A" <= ch <= "Z" or "0" <= ch <= "9":
+                out.append(ch)
+                continue
+            out.append("?")
+        return "".join(out)
+
+    sr, samples = read_wav_pcm16_mono(wav)
+    sr_i = int(sr)
+    if sr_i <= 0:
+        raise click.ClickException(f"无效采样率: {sr}")
+    if samples.size == 0:
+        raise click.ClickException("wav 为空")
+
+    chunk_n = int(round(float(chunk_ms) / 1000.0 * float(sr_i)))
+    chunk_n = max(1, int(chunk_n))
+    chunk_s = float(chunk_n) / float(sr_i)
+
+    locked_pitch_hz = float(decode_freq_hz) if decode_freq_hz is not None else -1.0
+    locked_wpm = float(decode_wpm) if decode_wpm is not None else -1.0
+
+    cal_summary = ""
+    if bool(calibrate) and (locked_pitch_hz <= 0.0 or locked_wpm <= 0.0):
+        cal_s = max(1.0, float(calibrate_seconds))
+        cal_n = int(round(cal_s * float(sr_i)))
+        cal_n = max(1, min(int(samples.size), int(cal_n)))
+        cal_x = samples[:cal_n]
+        cal = gg_decode_mono(
+            cal_x,
+            sample_rate=int(sr_i),
+            history_s=3.0,
+            freq_min_hz=float(decode_freq_min_hz),
+            freq_max_hz=float(decode_freq_max_hz),
+            wpm_min=12,
+            wpm_max=40,
+            coarse_wpm_step=5,
+            min_on_dits=0.4,
+            min_off_dits=0.25,
+            update_cost_gate=1.0,
+            emit_cost_gate=float(decode_max_cost),
+            full_search_period_frames=4,
+            tracking_level_delta=10,
+        )
+        cal_text = " ".join(str(cal.text).split())
+        cal_summary = (
+            f"cal pitch={cal.pitch_hz:.0f}Hz wpm={cal.speed_wpm:.0f} "
+            f"cost={cal.cost:.2f} text={cal_text[:16]!r}"
+        )
+        if locked_pitch_hz <= 0.0 and float(cal.pitch_hz) > 0.0:
+            locked_pitch_hz = float(cal.pitch_hz)
+        if locked_wpm <= 0.0 and float(cal.speed_wpm) > 0.0:
+            locked_wpm = float(cal.speed_wpm)
+
+    decoder = GgMorseStreamDecoder(
+        sample_rate_in=sr_i,
+        history_s=3.0,
+        frequency_hz=float(locked_pitch_hz),
+        speed_wpm=float(locked_wpm),
+        freq_min_hz=float(decode_freq_min_hz),
+        freq_max_hz=float(decode_freq_max_hz),
+        wpm_min=12,
+        wpm_max=40,
+        coarse_wpm_step=5,
+        min_on_dits=0.4,
+        min_off_dits=0.25,
+        emit_cost_gate=float(decode_max_cost),
+        full_search_period_frames=4,
+        tracking_level_delta=10,
+    )
+
+    player: AudioPlayer | None = None
+    if bool(play_audio):
+        realtime = True
+        try:
+            player = AudioPlayer(
+                input_rate=sr_i,
+                gain=float(audio_gain),
+            )
+            player.start()
+        except ImportError as e:
+            console.print(f"[dim]音频播放不可用：{e}[/dim]")
+            player = None
+
+    lock_badge = ""
+    if locked_pitch_hz > 0.0:
+        lock_badge += f" lock={locked_pitch_hz:.0f}Hz"
+    if locked_wpm > 0.0:
+        lock_badge += f" {locked_wpm:.0f}wpm"
+
+    if cal_summary:
+        console.print(f"[dim]{cal_summary}[/dim]")
+    if lock_badge.strip():
+        console.print(f"[dim]{lock_badge.strip()}[/dim]")
+
+    started_at = time.monotonic()
+    fed_s = 0.0
+    window = ""
+    emit_events = 0
+    emit_windows = 0
+
+    try:
+        for i in range(0, int(samples.size), int(chunk_n)):
+            now = time.monotonic()
+            if bool(realtime):
+                target = started_at + fed_s
+                delay = target - now
+                if delay > 0:
+                    time.sleep(min(0.25, float(delay)))
+
+            chunk = samples[i : i + int(chunk_n)]
+            if chunk.size == 0:
+                break
+            fed_s += chunk_s
+
+            if player is not None:
+                player.feed(chunk)
+
+            res = decoder.feed(chunk)
+            text = normalize_piece(str(res.text))
+            if text:
+                emit_events += 1
+                window += text
+                while len(window) >= 32:
+                    emit_windows += 1
+                    head = window[:32]
+                    t_s = float(i) / float(sr_i)
+                    click.echo(f"{t_s:7.1f}s emit={emit_windows} rx={head!r}")
+                    window = window[32:]
+
+        tail = decoder.flush(tail_s=0.6)
+        tail_text = normalize_piece(str(tail.text))
+        if tail_text:
+            emit_events += 1
+            window += tail_text
+            while len(window) >= 32:
+                emit_windows += 1
+                head = window[:32]
+                click.echo(f"{fed_s:7.1f}s emit={emit_windows} rx={head!r}")
+                window = window[32:]
+    finally:
+        if player is not None:
+            player.stop()
+
+    ratio = emit_events / max(1.0, float(fed_s))
+    click.echo(
+        f"done: seconds={fed_s:.2f} events={emit_events} windows={emit_windows} "
+        f"rate={ratio:.2f}/s"
+    )
+
+
 @cli.command()
 @click.option("--callsign", "-c", default=None, help="您的呼号")
 @click.option("--email", "-e", default=None, help="您的邮箱")
