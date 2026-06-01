@@ -346,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
 
     started_at = time.monotonic()
     fed_s = 0.0
+    abs_fed_s = float(feed_start_s)
     for i in range(int(feed_start_i), int(feed_end_i), int(chunk_n)):
         _maybe_sleep_realtime(
             realtime=bool(args.realtime),
@@ -358,6 +359,7 @@ def main(argv: list[str] | None = None) -> int:
         if chunk.size == 0:
             break
         fed_s += float(chunk.size) / float(sr_i)
+        abs_fed_s = float(feed_start_s) + float(fed_s)
 
         res = decoder.feed(chunk)
         text = _normalize_piece(str(res.text))
@@ -397,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
                 window_chars=k,
                 offset_end=last_emitted_offset,
                 emit=emit,
-                time_s=fed_s,
+                time_s=abs_fed_s,
                 semantic=semantic,
                 qsos=qsos,
                 gate_output=bool(args.gate_output),
@@ -416,7 +418,7 @@ def main(argv: list[str] | None = None) -> int:
             window_chars=k,
             offset_end=last_emitted_offset,
             emit=emit,
-            time_s=fed_s,
+            time_s=abs_fed_s,
             semantic=semantic,
             qsos=qsos,
             gate_output=bool(args.gate_output),
