@@ -302,8 +302,11 @@ SemanticSubRole = Literal[
     "FULL_CALLSIGN",
     "CQ_TEST",
     "THANKS",
+    "CLOSING",
     "SIGNAL_REPORT",
     "CQ_ZONE",
+    "SERIAL_NUM",
+    "CALLSIGN_PART",
     "PREFIX_MATCH",
 ]
 
@@ -317,7 +320,7 @@ class TokenSemantic(TypedDict):
 class TokenPayload(TypedDict):
     token: str
     syntax: TokenSyntax
-    semantic: TokenSemantic | None
+    semantic: list[TokenSemantic]
     start: int
     end: int
     abs_start: int | None
@@ -502,9 +505,9 @@ def _extract_tokens_payload(*, rx: str, offset_end: int | None) -> list[TokenPay
     out: list[TokenPayload] = []
     for t in spans:
         syntax = _classify_token_syntax(t.token)
-        semantic = _classify_token_semantic(t.token)
+        semantic = _semantic_candidates(t.token)
         entity: str | None = None
-        if semantic is not None and semantic["role"] in {"CALLSIGN", "FRAGMENT"}:
+        if any(c["role"] in {"CALLSIGN", "FRAGMENT"} for c in semantic):
             entity = _safe_detect_entity(t.token)
         abs_start: int | None
         abs_end: int | None
@@ -539,38 +542,85 @@ def _classify_token_syntax(token: str) -> TokenSyntax:
     return "OTHER"
 
 
-def _classify_token_semantic(token: str) -> TokenSemantic | None:
+def _semantic_candidates(token: str) -> list[TokenSemantic]:
+    candidates: list[TokenSemantic] = []
+
     if _is_control_token(token):
         if token in {"CQ", "TEST"}:
-            return {"role": "CONTROL", "sub_role": "CQ_TEST", "confidence": 1.0}
+            candidates.append(
+                {"role": "CONTROL", "sub_role": "CQ_TEST", "confidence": 1.0}
+            )
+            return candidates
         if token == "TU":
-            return {"role": "CONTROL", "sub_role": "THANKS", "confidence": 1.0}
-        return {"role": "CONTROL", "sub_role": "CQ_TEST", "confidence": 0.7}
+            candidates.append(
+                {"role": "CONTROL", "sub_role": "THANKS", "confidence": 1.0}
+            )
+            return candidates
+        if token == "73":
+            candidates.append(
+                {"role": "CONTROL", "sub_role": "CLOSING", "confidence": 1.0}
+            )
+            return candidates
+        candidates.append({"role": "CONTROL", "sub_role": "CQ_TEST", "confidence": 0.7})
+        return candidates
 
     if _is_report_token(token):
-        return {"role": "REPORT", "sub_role": "SIGNAL_REPORT", "confidence": 0.9}
+        candidates.append(
+            {"role": "REPORT", "sub_role": "SIGNAL_REPORT", "confidence": 0.9}
+        )
+        return candidates
 
-    if _is_zone_token(token):
-        return {"role": "EXCHANGE", "sub_role": "CQ_ZONE", "confidence": 0.6}
+    if token.isdigit():
+        if len(token) == 2:
+            candidates.append(
+                {"role": "EXCHANGE", "sub_role": "CQ_ZONE", "confidence": 0.65}
+            )
+            candidates.append(
+                {"role": "EXCHANGE", "sub_role": "SERIAL_NUM", "confidence": 0.25}
+            )
+            candidates.append(
+                {
+                    "role": "FRAGMENT",
+                    "sub_role": "CALLSIGN_PART",
+                    "confidence": 0.10,
+                }
+            )
+        else:
+            candidates.append(
+                {"role": "FRAGMENT", "sub_role": "CALLSIGN_PART", "confidence": 0.55}
+            )
+            candidates.append(
+                {"role": "EXCHANGE", "sub_role": "SERIAL_NUM", "confidence": 0.35}
+            )
+        return _prune_candidates(candidates)
 
     if _is_callsign_shape(token):
         entity = _safe_detect_entity(token)
         if entity is not None:
-            return {
-                "role": "CALLSIGN",
-                "sub_role": "FULL_CALLSIGN",
-                "confidence": 0.98,
-            }
-        return {
-            "role": "CALLSIGN",
-            "sub_role": "FULL_CALLSIGN",
-            "confidence": 0.75,
-        }
+            candidates.append(
+                {"role": "CALLSIGN", "sub_role": "FULL_CALLSIGN", "confidence": 0.98}
+            )
+        else:
+            candidates.append(
+                {"role": "CALLSIGN", "sub_role": "FULL_CALLSIGN", "confidence": 0.75}
+            )
+        return candidates
 
-    if _is_prefix_fragment_candidate(token) and _safe_detect_entity(token) is not None:
-        return {"role": "FRAGMENT", "sub_role": "PREFIX_MATCH", "confidence": 0.7}
+    if _is_prefix_fragment_candidate(token):
+        entity = _safe_detect_entity(token)
+        if entity is not None:
+            candidates.append(
+                {"role": "FRAGMENT", "sub_role": "PREFIX_MATCH", "confidence": 0.7}
+            )
+            return candidates
 
-    return None
+    return candidates
+
+
+def _prune_candidates(candidates: list[TokenSemantic]) -> list[TokenSemantic]:
+    kept = [c for c in candidates if float(c["confidence"]) >= 0.05]
+    kept.sort(key=lambda c: float(c["confidence"]), reverse=True)
+    return kept[:3]
 
 
 _USA_PREFIX_RE = re.compile(r"^(?:K|N|W|A[A-L])")
