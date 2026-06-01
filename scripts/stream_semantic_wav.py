@@ -155,15 +155,34 @@ def _emit_and_process(
         print(line, file=sys.stderr, flush=True)
     events = semantic.feed(line)
     for ev in events:
-        qsos.append(ev.qso)
+        if ev.kind == "QSO_LOG":
+            qsos.append(ev.qso)
+            if show_qso:
+                print(
+                    json.dumps(
+                        {
+                            "type": ev.kind,
+                            "t_s": ev.t_s,
+                            "emit": ev.emit,
+                            "offset_end": ev.offset_end,
+                            "qso": ev.qso,
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    flush=True,
+                )
+            continue
         if show_qso:
             print(
                 json.dumps(
                     {
+                        "type": ev.kind,
                         "t_s": ev.t_s,
                         "emit": ev.emit,
                         "offset_end": ev.offset_end,
-                        "qso": ev.qso,
+                        "callsign": ev.callsign,
+                        "entity": ev.entity,
                     },
                     indent=2,
                     ensure_ascii=False,

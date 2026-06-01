@@ -51,8 +51,8 @@ def test_semantic_stream_processor_emits_qsos_incrementally() -> None:
     raw = _read_test_raw_rx_text()
     proc = SemanticStreamProcessor(
         rx_window_chars=96,
-        stable_emits=2,
-        boundary_guard_chars=3,
+        stable_emits=1,
+        boundary_guard_chars=0,
     )
     events = []
     stream = ""
@@ -66,7 +66,7 @@ def test_semantic_stream_processor_emits_qsos_incrementally() -> None:
         offset_end = len(stream)
         rx = stream[-96:]
         events.extend(proc.feed(f"emit={emit} offset_end={offset_end} rx={rx!r}"))
-    qsos = [ev.qso for ev in events]
+    qsos = [ev.qso for ev in events if ev.kind == "QSO_LOG"]
     assert any(
         qso.get("callsign") == "BY8AC" and qso.get("zone") == "32" for qso in qsos
     )

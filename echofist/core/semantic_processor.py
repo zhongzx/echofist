@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 from echofist.core.callsign_prefix_rules import (
     detect_dxcc_entity,
@@ -72,8 +73,22 @@ _RX_PAYLOAD_RE = re.compile(r"rx='(.*?)'", re.DOTALL)
 def _extract_rx_payload(raw_text: str) -> str:
     matches = _RX_PAYLOAD_RE.findall(raw_text)
     if matches:
-        return "\n".join(matches)
-    return raw_text
+        text = "\n".join(matches)
+    else:
+        text = raw_text
+    return _preprocess_stream_text(text)
+
+
+_CONTROL_WORDS: tuple[str, ...] = ("CQ", "TEST", "TU", "DE", "QRZ", "73")
+_CONTROL_WORDS_RE = re.compile(r"^(?:CQ|TEST|TU|DE|QRZ|73)$")
+
+
+def _preprocess_stream_text(text: str) -> str:
+    s = str(text)
+    s = re.sub(r"\b(5NN|599)([A-Z0-9]{4,})\b", r"\1 \2", s)
+    for _ in range(2):
+        s = re.sub(r"\b(CQ|TEST|TU|DE|QRZ)([A-Z0-9]{3,})\b", r"\1 \2", s)
+    return s
 
 
 def _is_report_token(token: str) -> bool:
@@ -118,6 +133,30 @@ def _tokenize_with_spans(text: str) -> list[TokenSpan]:
         tok = normalize_callsign_token(raw)
         if not tok:
             continue
+        if _CONTROL_WORDS_RE.match(tok) is not None:
+            out.append(TokenSpan(token=tok, start=int(m.start()), end=int(m.end())))
+            continue
+        if len(tok) >= 6 and any(tok.startswith(w) for w in _CONTROL_WORDS):
+            for w in _CONTROL_WORDS:
+                if tok.startswith(w) and len(tok) > len(w):
+                    a = w
+                    b = tok[len(w) :]
+                    out.append(
+                        TokenSpan(
+                            token=a,
+                            start=int(m.start()),
+                            end=int(m.start()) + len(a),
+                        )
+                    )
+                    out.append(
+                        TokenSpan(
+                            token=b,
+                            start=int(m.start()) + len(a),
+                            end=int(m.end()),
+                        )
+                    )
+                    break
+            continue
         out.append(TokenSpan(token=tok, start=int(m.start()), end=int(m.end())))
     return out
 
@@ -142,7 +181,9 @@ def _glue_callsign_fragments(tokens: list[TokenSpan]) -> list[TokenSpan]:
         if i + 1 < len(tokens):
             t1 = tokens[i + 1]
             if (
-                not _is_report_token(t0.token)
+                _CONTROL_WORDS_RE.match(t0.token) is None
+                and _CONTROL_WORDS_RE.match(t1.token) is None
+                and not _is_report_token(t0.token)
                 and not _is_report_token(t1.token)
                 and not _is_zone_token(t0.token)
                 and not _is_zone_token(t1.token)
@@ -208,10 +249,24 @@ class QsoCandidate:
 
 @dataclass(frozen=True, slots=True)
 class StreamQsoEvent:
+    kind: Literal["QSO_LOG"]
     t_s: float | None
     emit: int | None
     offset_end: int | None
     qso: dict[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class StreamCqSpotEvent:
+    kind: Literal["CQ_SPOT"]
+    t_s: float | None
+    emit: int | None
+    offset_end: int | None
+    callsign: str
+    entity: str | None
+
+
+StreamEvent = StreamQsoEvent | StreamCqSpotEvent
 
 
 class SemanticStreamProcessor:
@@ -221,16 +276,24 @@ class SemanticStreamProcessor:
         rx_window_chars: int = 96,
         stable_emits: int = 2,
         boundary_guard_chars: int = 3,
+        running_station: str | None = None,
+        dedup_window_chars: int = 256,
     ) -> None:
         self._rx_window_chars = int(rx_window_chars)
         self._stable_emits = int(stable_emits)
         self._boundary_guard_chars = int(boundary_guard_chars)
+        self._dedup_window_chars = int(dedup_window_chars)
 
         self._committed: set[tuple[str, str]] = set()
         self._streak: dict[tuple[str, str], tuple[int, int]] = {}
         self._internal_emit = 0
+        self._running_station = (
+            normalize_callsign_token(running_station) if running_station else None
+        )
+        self._host_counts: dict[str, int] = {}
+        self._recent_commits: list[tuple[int, str, str]] = []
 
-    def feed(self, raw_line: str) -> list[StreamQsoEvent]:
+    def feed(self, raw_line: str) -> list[StreamEvent]:
         t_s, emit, offset_end, rx = _parse_stream_line(raw_line)
         rx = rx.replace("'", " ")
         rx = rx[-max(1, self._rx_window_chars) :]
@@ -238,14 +301,34 @@ class SemanticStreamProcessor:
             self._internal_emit += 1
             emit = self._internal_emit
 
+        out: list[StreamEvent] = []
+        for spot in _extract_cq_spots(rx):
+            if self._running_station is None:
+                self._host_counts[spot] = int(self._host_counts.get(spot, 0)) + 1
+                if int(self._host_counts[spot]) >= 3:
+                    self._running_station = spot
+            out.append(
+                StreamCqSpotEvent(
+                    kind="CQ_SPOT",
+                    t_s=t_s,
+                    emit=int(emit),
+                    offset_end=offset_end,
+                    callsign=spot,
+                    entity=detect_dxcc_entity(spot),
+                )
+            )
+
         candidates = _extract_qso_candidates(
             rx,
             boundary_guard_chars=self._boundary_guard_chars,
         )
-        out: list[StreamQsoEvent] = []
+
         for cand in candidates:
             qso = cand.qso
             key = (qso["callsign"], qso["zone"])
+            if self._running_station and qso["callsign"] == self._running_station:
+                continue
+            key = self._maybe_upgrade_dedup(key=key, offset_end=offset_end)
             if key in self._committed:
                 continue
             if cand.boundary_risky:
@@ -254,6 +337,22 @@ class SemanticStreamProcessor:
             prev = self._streak.get(key)
             if prev is None:
                 self._streak[key] = (int(emit), 1)
+                if self._stable_emits > 1:
+                    continue
+                self._committed.add(key)
+                self._remember_commit(key=key, offset_end=offset_end)
+                if key[0] != qso["callsign"]:
+                    qso = dict(qso)
+                    qso["callsign"] = key[0]
+                out.append(
+                    StreamQsoEvent(
+                        kind="QSO_LOG",
+                        t_s=t_s,
+                        emit=int(emit),
+                        offset_end=offset_end,
+                        qso=qso,
+                    )
+                )
                 continue
 
             last_emit, streak = prev
@@ -267,8 +366,13 @@ class SemanticStreamProcessor:
                 continue
 
             self._committed.add(key)
+            self._remember_commit(key=key, offset_end=offset_end)
+            if key[0] != qso["callsign"]:
+                qso = dict(qso)
+                qso["callsign"] = key[0]
             out.append(
                 StreamQsoEvent(
+                    kind="QSO_LOG",
                     t_s=t_s,
                     emit=int(emit),
                     offset_end=offset_end,
@@ -276,6 +380,34 @@ class SemanticStreamProcessor:
                 )
             )
         return out
+
+    def _remember_commit(self, *, key: tuple[str, str], offset_end: int | None) -> None:
+        if offset_end is None:
+            return
+        self._recent_commits.append((int(offset_end), key[0], key[1]))
+        max_keep = max(8, int(self._dedup_window_chars) // 8)
+        while len(self._recent_commits) > max_keep:
+            self._recent_commits.pop(0)
+
+    def _maybe_upgrade_dedup(
+        self,
+        *,
+        key: tuple[str, str],
+        offset_end: int | None,
+    ) -> tuple[str, str]:
+        if offset_end is None:
+            return key
+        zone = key[1]
+        a = key[0]
+        for off, callsign, z in reversed(self._recent_commits):
+            if z != zone:
+                continue
+            if int(offset_end) - int(off) > int(self._dedup_window_chars):
+                break
+            b = callsign
+            if _is_similar_callsign(a, b):
+                return (a if len(a) >= len(b) else b, zone)
+        return key
 
 
 def _extract_qso_candidates(
@@ -361,13 +493,18 @@ def _find_report_and_zone(
     zone: str | None = None
     zone_end = 0
     for t in tokens[i + 1 : i + 6]:
+        if _is_report_token(t.token) or _is_zone_token(t.token):
+            pass
+        elif _is_callsign_shape(t.token) and detect_dxcc_entity(t.token) is not None:
+            return None, 0, None, 0
         if report is None and _is_report_token(t.token):
             report = t.token
             report_end = int(t.end)
             continue
         if zone is None and _is_zone_token(t.token):
-            zone = t.token
-            zone_end = int(t.end)
+            if report is not None:
+                zone = t.token
+                zone_end = int(t.end)
             continue
         if report is not None and zone is not None:
             break
@@ -389,3 +526,60 @@ def _is_boundary_risky(
         or int(zone_end) >= int(boundary_at)
         or int(report_end) >= int(boundary_at)
     )
+
+
+def _extract_cq_spots(text: str) -> list[str]:
+    tokens = _tokenize_with_spans(text)
+    tokens = _filter_noise_tokens(tokens)
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for i, t in enumerate(tokens):
+        if t.token not in {"CQ", "TEST"}:
+            continue
+        for nxt in tokens[i + 1 : i + 4]:
+            if not _is_callsign_shape(nxt.token):
+                continue
+            if detect_dxcc_entity(nxt.token) is None:
+                continue
+            if nxt.token in seen:
+                continue
+            seen.add(nxt.token)
+            out.append(nxt.token)
+            break
+    return out
+
+
+def _is_similar_callsign(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if a in b or b in a:
+        return True
+    return _bounded_levenshtein(a, b, max_dist=2) <= 2
+
+
+def _bounded_levenshtein(a: str, b: str, *, max_dist: int) -> int:
+    if a == b:
+        return 0
+    if abs(len(a) - len(b)) > int(max_dist):
+        return int(max_dist) + 1
+    if len(a) > len(b):
+        a, b = b, a
+    prev = list(range(len(a) + 1))
+    for j, cb in enumerate(b, start=1):
+        cur = [j]
+        row_min = j
+        for i, ca in enumerate(a, start=1):
+            ins = cur[i - 1] + 1
+            delete = prev[i] + 1
+            sub = prev[i - 1] + (0 if ca == cb else 1)
+            v = ins if ins < delete else delete
+            if sub < v:
+                v = sub
+            cur.append(v)
+            if v < row_min:
+                row_min = v
+        if row_min > int(max_dist):
+            return int(max_dist) + 1
+        prev = cur
+    return prev[-1]
