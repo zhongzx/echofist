@@ -288,19 +288,36 @@ class StreamCqSpotEvent:
     entity: str | None
 
 
-TokenKind = Literal[
+TokenSyntax = Literal["DIGIT", "ALPHA", "ALNUM", "OTHER"]
+
+SemanticRole = Literal[
+    "CALLSIGN",
     "CONTROL",
     "REPORT",
-    "ZONE",
-    "CALLSIGN_CANDIDATE",
-    "ALNUM",
-    "OTHER",
+    "EXCHANGE",
+    "FRAGMENT",
 ]
+
+SemanticSubRole = Literal[
+    "FULL_CALLSIGN",
+    "CQ_TEST",
+    "THANKS",
+    "SIGNAL_REPORT",
+    "CQ_ZONE",
+    "PREFIX_MATCH",
+]
+
+
+class TokenSemantic(TypedDict):
+    role: SemanticRole
+    sub_role: SemanticSubRole
+    confidence: float
 
 
 class TokenPayload(TypedDict):
     token: str
-    kind: TokenKind
+    syntax: TokenSyntax
+    semantic: TokenSemantic | None
     start: int
     end: int
     abs_start: int | None
@@ -484,9 +501,10 @@ def _extract_tokens_payload(*, rx: str, offset_end: int | None) -> list[TokenPay
     spans = _filter_noise_tokens(spans)
     out: list[TokenPayload] = []
     for t in spans:
-        kind = _classify_token_kind(t.token)
+        syntax = _classify_token_syntax(t.token)
+        semantic = _classify_token_semantic(t.token)
         entity: str | None = None
-        if kind == "CALLSIGN_CANDIDATE":
+        if semantic is not None and semantic["role"] in {"CALLSIGN", "FRAGMENT"}:
             entity = detect_dxcc_entity(t.token)
         abs_start: int | None
         abs_end: int | None
@@ -499,7 +517,8 @@ def _extract_tokens_payload(*, rx: str, offset_end: int | None) -> list[TokenPay
         out.append(
             {
                 "token": t.token,
-                "kind": kind,
+                "syntax": syntax,
+                "semantic": semantic,
                 "start": int(t.start),
                 "end": int(t.end),
                 "abs_start": abs_start,
@@ -510,18 +529,41 @@ def _extract_tokens_payload(*, rx: str, offset_end: int | None) -> list[TokenPay
     return out
 
 
-def _classify_token_kind(token: str) -> TokenKind:
-    if _is_control_token(token):
-        return "CONTROL"
-    if _is_report_token(token):
-        return "REPORT"
-    if _is_zone_token(token):
-        return "ZONE"
-    if _is_callsign_shape(token) and detect_dxcc_entity(token) is not None:
-        return "CALLSIGN_CANDIDATE"
+def _classify_token_syntax(token: str) -> TokenSyntax:
+    if token.isdigit():
+        return "DIGIT"
+    if token.isalpha():
+        return "ALPHA"
     if token.isalnum():
         return "ALNUM"
     return "OTHER"
+
+
+def _classify_token_semantic(token: str) -> TokenSemantic | None:
+    if _is_control_token(token):
+        if token in {"CQ", "TEST"}:
+            return {"role": "CONTROL", "sub_role": "CQ_TEST", "confidence": 1.0}
+        if token == "TU":
+            return {"role": "CONTROL", "sub_role": "THANKS", "confidence": 1.0}
+        return {"role": "CONTROL", "sub_role": "CQ_TEST", "confidence": 0.7}
+
+    if _is_report_token(token):
+        return {"role": "REPORT", "sub_role": "SIGNAL_REPORT", "confidence": 0.9}
+
+    if _is_zone_token(token):
+        return {"role": "EXCHANGE", "sub_role": "CQ_ZONE", "confidence": 0.6}
+
+    if _is_callsign_shape(token) and detect_dxcc_entity(token) is not None:
+        return {"role": "CALLSIGN", "sub_role": "FULL_CALLSIGN", "confidence": 0.98}
+
+    if (
+        token.isalnum()
+        and 2 <= len(token) <= 3
+        and detect_dxcc_entity(token) is not None
+    ):
+        return {"role": "FRAGMENT", "sub_role": "PREFIX_MATCH", "confidence": 0.7}
+
+    return None
 
 
 def _extract_qso_candidates(
