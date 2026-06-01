@@ -38,6 +38,10 @@ def _normalize_piece(raw: str) -> str:
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="stream_token_wav")
     p.add_argument("--wav", required=True)
+    p.add_argument("--start-s", type=float, default=0.0)
+    p.add_argument("--duration-s", type=float, default=None)
+    p.add_argument("--warmup-s", type=float, default=2.0)
+    p.add_argument("--tail-s", type=float, default=1.0)
     p.add_argument("--chunk-ms", type=float, default=40.0)
     p.add_argument("--decode-max-cost", type=float, default=0.45)
     p.add_argument("--decode-freq-hz", type=float, default=None)
@@ -51,6 +55,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stable-emits", type=int, default=2)
     p.add_argument("--boundary-guard-chars", type=int, default=3)
     p.add_argument("--realtime", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--speed", type=float, default=1.0)
+    p.add_argument("--gate-output", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--show-rx", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--show-tokens", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--show-qso", action=argparse.BooleanOptionalAction, default=True)
@@ -135,10 +141,18 @@ def _build_stream_decoder(
     )
 
 
-def _maybe_sleep_realtime(*, realtime: bool, started_at: float, fed_s: float) -> None:
+def _maybe_sleep_realtime(
+    *,
+    realtime: bool,
+    started_at: float,
+    fed_s: float,
+    speed: float,
+) -> None:
     if not realtime:
         return
-    target = started_at + float(fed_s)
+    if float(speed) <= 0.0:
+        return
+    target = started_at + float(fed_s) / float(speed)
     delay = target - time.monotonic()
     if delay > 0:
         time.sleep(min(0.25, float(delay)))
@@ -147,18 +161,29 @@ def _maybe_sleep_realtime(*, realtime: bool, started_at: float, fed_s: float) ->
 def _emit_and_process(
     *,
     line: str,
+    time_s: float,
     semantic: TokenExtractor,
     qsos: list[dict[str, str]],
+    gate_output: bool,
+    output_start_s: float,
+    output_end_s: float | None,
     show_rx: bool,
     show_tokens: bool,
     show_qso: bool,
 ) -> None:
-    if show_rx:
+    in_window = True
+    if gate_output:
+        if float(time_s) < float(output_start_s):
+            in_window = False
+        if output_end_s is not None and float(time_s) > float(output_end_s):
+            in_window = False
+
+    if show_rx and in_window:
         print(line, file=sys.stderr, flush=True)
     events = semantic.feed(line)
     for ev in events:
         if ev.kind == "TOKENS":
-            if show_tokens:
+            if show_tokens and in_window:
                 print(
                     json.dumps(
                         {
@@ -175,8 +200,9 @@ def _emit_and_process(
                 )
             continue
         if ev.kind == "QSO_LOG":
-            qsos.append(ev.qso)
-            if show_qso:
+            if in_window:
+                qsos.append(ev.qso)
+            if show_qso and in_window:
                 print(
                     json.dumps(
                         {
@@ -192,7 +218,7 @@ def _emit_and_process(
                     flush=True,
                 )
             continue
-        if show_qso:
+        if show_qso and in_window:
             print(
                 json.dumps(
                     {
@@ -219,6 +245,9 @@ def _emit_sliding_window(
     time_s: float,
     semantic: TokenExtractor,
     qsos: list[dict[str, str]],
+    gate_output: bool,
+    output_start_s: float,
+    output_end_s: float | None,
     show_rx: bool,
     show_tokens: bool,
     show_qso: bool,
@@ -229,8 +258,12 @@ def _emit_sliding_window(
     line = f"{float(time_s):7.1f}s emit={int(emit)} offset_end={off} rx={rx!r}"
     _emit_and_process(
         line=line,
+        time_s=float(time_s),
         semantic=semantic,
         qsos=qsos,
+        gate_output=bool(gate_output),
+        output_start_s=float(output_start_s),
+        output_end_s=output_end_s,
         show_rx=show_rx,
         show_tokens=show_tokens,
         show_qso=show_qso,
@@ -247,13 +280,40 @@ def main(argv: list[str] | None = None) -> int:
 
     chunk_n = int(round(float(args.chunk_ms) / 1000.0 * float(sr_i)))
     chunk_n = max(1, int(chunk_n))
-    chunk_s = float(chunk_n) / float(sr_i)
+
+    total_s = float(samples.size) / float(sr_i)
+    start_s = max(0.0, float(args.start_s))
+    duration_s: float | None
+    if args.duration_s is None:
+        duration_s = None
+    else:
+        duration_s = max(0.0, float(args.duration_s))
+    output_start_s = start_s
+    output_end_s: float | None
+    if duration_s is None:
+        output_end_s = None
+    else:
+        output_end_s = min(float(total_s), float(start_s + duration_s))
+
+    warmup_s = max(0.0, float(args.warmup_s))
+    tail_s = max(0.0, float(args.tail_s))
+    feed_start_s = max(0.0, float(output_start_s - warmup_s))
+    feed_end_s: float
+    if output_end_s is None:
+        feed_end_s = min(float(total_s), float(total_s))
+    else:
+        feed_end_s = min(float(total_s), float(output_end_s + tail_s))
+
+    feed_start_i = int(round(feed_start_s * float(sr_i)))
+    feed_end_i = int(round(feed_end_s * float(sr_i)))
+    feed_start_i = max(0, min(feed_start_i, int(samples.size)))
+    feed_end_i = max(feed_start_i, min(feed_end_i, int(samples.size)))
 
     locked_pitch_hz = float(args.decode_freq_hz) if args.decode_freq_hz else -1.0
     locked_wpm = float(args.decode_wpm) if args.decode_wpm else -1.0
 
     locked_pitch_hz, locked_wpm = _calibrate_lock(
-        samples=samples,
+        samples=samples[feed_start_i:feed_end_i],
         sample_rate=sr_i,
         locked_pitch_hz=locked_pitch_hz,
         locked_wpm=locked_wpm,
@@ -286,17 +346,18 @@ def main(argv: list[str] | None = None) -> int:
 
     started_at = time.monotonic()
     fed_s = 0.0
-    for i in range(0, int(samples.size), int(chunk_n)):
+    for i in range(int(feed_start_i), int(feed_end_i), int(chunk_n)):
         _maybe_sleep_realtime(
             realtime=bool(args.realtime),
             started_at=started_at,
             fed_s=fed_s,
+            speed=float(args.speed),
         )
 
-        chunk = samples[i : i + int(chunk_n)]
+        chunk = samples[i : min(int(feed_end_i), i + int(chunk_n))]
         if chunk.size == 0:
             break
-        fed_s += chunk_s
+        fed_s += float(chunk.size) / float(sr_i)
 
         res = decoder.feed(chunk)
         text = _normalize_piece(str(res.text))
@@ -316,6 +377,9 @@ def main(argv: list[str] | None = None) -> int:
                 time_s=t_s,
                 semantic=semantic,
                 qsos=qsos,
+                gate_output=bool(args.gate_output),
+                output_start_s=float(output_start_s),
+                output_end_s=output_end_s,
                 show_rx=bool(args.show_rx),
                 show_tokens=bool(args.show_tokens),
                 show_qso=bool(args.show_qso),
@@ -336,6 +400,9 @@ def main(argv: list[str] | None = None) -> int:
                 time_s=fed_s,
                 semantic=semantic,
                 qsos=qsos,
+                gate_output=bool(args.gate_output),
+                output_start_s=float(output_start_s),
+                output_end_s=output_end_s,
                 show_rx=bool(args.show_rx),
                 show_tokens=bool(args.show_tokens),
                 show_qso=bool(args.show_qso),
@@ -352,6 +419,9 @@ def main(argv: list[str] | None = None) -> int:
             time_s=fed_s,
             semantic=semantic,
             qsos=qsos,
+            gate_output=bool(args.gate_output),
+            output_start_s=float(output_start_s),
+            output_end_s=output_end_s,
             show_rx=bool(args.show_rx),
             show_tokens=bool(args.show_tokens),
             show_qso=bool(args.show_qso),
