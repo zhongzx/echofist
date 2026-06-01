@@ -3079,6 +3079,122 @@ def ip2geo_lookup(ip_value: str, db_path: Path | None, source: str | None) -> No
     )
 
 
+@ip2geo.command("lookup-server")
+@click.option(
+    "--server",
+    "servers",
+    multiple=True,
+    required=True,
+    help="KiwiSDR 服务器（host:port）；host 可为 IPv4 或域名",
+)
+@click.option(
+    "--db",
+    "db_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=Path(".cache/ip2geo.sqlite3"),
+    show_default=True,
+    help="SQLite 路径（默认使用 .cache/ip2geo.sqlite3）",
+)
+@click.option(
+    "--source",
+    default="dbip-city-lite",
+    show_default=True,
+    help="限定查询的数据源标识（可选）",
+)
+def ip2geo_lookup_server(servers: tuple[str, ...], db_path: Path, source: str) -> None:
+    """对 KiwiSDR 服务器进行 DNS 解析并查询离线地理位置（验收用）"""
+    import socket
+
+    from echofist.core.ip2geo_database import Ip2GeoDatabase, dbip_attribution_text
+
+    table = Table(title="共享电台 IP → 城市/经纬度（离线库）")
+    table.add_column("server")
+    table.add_column("ipv4")
+    table.add_column("region")
+    table.add_column("city")
+    table.add_column("lat,lon")
+    table.add_column("dns(ms)")
+    table.add_column("lookup(ms)")
+    table.add_column("status")
+
+    db = Ip2GeoDatabase(path=db_path)
+    try:
+        for s in servers:
+            server = str(s).strip()
+            host = server.split(":", 1)[0].strip()
+            dns_ms: float | None = None
+            lookup_ms: float | None = None
+            ip: str | None = None
+            status = ""
+
+            t0 = time.perf_counter()
+            try:
+                socket.inet_aton(host)
+                ip = host
+            except OSError:
+                try:
+                    infos = socket.getaddrinfo(host, None, family=socket.AF_INET)
+                    if infos:
+                        ip = str(infos[0][4][0])
+                except OSError as e:
+                    status = f"dns_fail: {e}"
+            dns_ms = (time.perf_counter() - t0) * 1000.0
+
+            if ip is None:
+                table.add_row(
+                    server,
+                    "",
+                    "",
+                    "",
+                    "",
+                    f"{dns_ms:.2f}",
+                    "",
+                    status or "no_ipv4",
+                )
+                continue
+
+            t1 = time.perf_counter()
+            rec = db.lookup_ipv4(ip, source=source)
+            lookup_ms = (time.perf_counter() - t1) * 1000.0
+
+            if rec is None:
+                table.add_row(
+                    server,
+                    ip,
+                    "",
+                    "",
+                    "",
+                    f"{dns_ms:.2f}",
+                    f"{lookup_ms:.3f}",
+                    "miss",
+                )
+                continue
+
+            latlon = ""
+            if rec.latitude is not None and rec.longitude is not None:
+                latlon = f"{rec.latitude:.4f},{rec.longitude:.4f}"
+            table.add_row(
+                server,
+                ip,
+                rec.region or "",
+                rec.city or "",
+                latlon,
+                f"{dns_ms:.2f}",
+                f"{lookup_ms:.3f}",
+                "ok",
+            )
+    finally:
+        db.close()
+
+    console.print(table)
+    console.print(
+        Panel(
+            "\n".join([str(db_path), dbip_attribution_text()]),
+            border_style="yellow",
+        )
+    )
+
+
 @cli.command()
 @click.option("--server", "-s", required=True, help="KiwiSDR服务器地址")
 @click.option("--freq", "-f", type=float, default=7.023, help="频率 (MHz)")
