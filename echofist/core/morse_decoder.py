@@ -1358,7 +1358,7 @@ class GgMorseStreamDecoder:
         if int(len(self._rx)) > int(before_len) and float(best_cost) < float(
             self._emit_cost_gate
         ):
-            self._last_good = self._result("")
+            self._last_good = self._result("".join(self._rx[before_len:]))
 
     def _analyze_best(
         self,
