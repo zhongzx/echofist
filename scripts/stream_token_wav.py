@@ -52,6 +52,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--boundary-guard-chars", type=int, default=3)
     p.add_argument("--realtime", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--show-rx", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--show-tokens", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--show-qso", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument(
         "--final-json",
@@ -149,12 +150,30 @@ def _emit_and_process(
     semantic: TokenExtractor,
     qsos: list[dict[str, str]],
     show_rx: bool,
+    show_tokens: bool,
     show_qso: bool,
 ) -> None:
     if show_rx:
         print(line, file=sys.stderr, flush=True)
     events = semantic.feed(line)
     for ev in events:
+        if ev.kind == "TOKENS":
+            if show_tokens:
+                print(
+                    json.dumps(
+                        {
+                            "type": ev.kind,
+                            "t_s": ev.t_s,
+                            "emit": ev.emit,
+                            "offset_end": ev.offset_end,
+                            "tokens": ev.tokens,
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    flush=True,
+                )
+            continue
         if ev.kind == "QSO_LOG":
             qsos.append(ev.qso)
             if show_qso:
@@ -201,6 +220,7 @@ def _emit_sliding_window(
     semantic: TokenExtractor,
     qsos: list[dict[str, str]],
     show_rx: bool,
+    show_tokens: bool,
     show_qso: bool,
 ) -> None:
     k = max(1, int(window_chars))
@@ -212,6 +232,7 @@ def _emit_sliding_window(
         semantic=semantic,
         qsos=qsos,
         show_rx=show_rx,
+        show_tokens=show_tokens,
         show_qso=show_qso,
     )
 
@@ -296,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
                 semantic=semantic,
                 qsos=qsos,
                 show_rx=bool(args.show_rx),
+                show_tokens=bool(args.show_tokens),
                 show_qso=bool(args.show_qso),
             )
 
@@ -315,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
                 semantic=semantic,
                 qsos=qsos,
                 show_rx=bool(args.show_rx),
+                show_tokens=bool(args.show_tokens),
                 show_qso=bool(args.show_qso),
             )
 
@@ -330,6 +353,7 @@ def main(argv: list[str] | None = None) -> int:
             semantic=semantic,
             qsos=qsos,
             show_rx=bool(args.show_rx),
+            show_tokens=bool(args.show_tokens),
             show_qso=bool(args.show_qso),
         )
 

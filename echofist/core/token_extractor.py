@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast
 import re
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypedDict
 
 from echofist.core.callsign_prefix_rules import (
     detect_dxcc_entity,
@@ -91,6 +91,10 @@ def _preprocess_stream_text(text: str) -> str:
     return s
 
 
+def _is_control_token(token: str) -> bool:
+    return _CONTROL_WORDS_RE.match(token) is not None
+
+
 def _is_report_token(token: str) -> bool:
     if token == "599":
         return True
@@ -133,8 +137,26 @@ def _tokenize_with_spans(text: str) -> list[TokenSpan]:
         tok = normalize_callsign_token(raw)
         if not tok:
             continue
-        if _CONTROL_WORDS_RE.match(tok) is not None:
+        if _is_control_token(tok):
             out.append(TokenSpan(token=tok, start=int(m.start()), end=int(m.end())))
+            continue
+        if len(tok) >= 7 and (tok.startswith("5NN") or tok.startswith("599")):
+            head = tok[:3]
+            tail = tok[3:]
+            out.append(
+                TokenSpan(
+                    token=head,
+                    start=int(m.start()),
+                    end=int(m.start()) + 3,
+                )
+            )
+            out.append(
+                TokenSpan(
+                    token=tail,
+                    start=int(m.start()) + 3,
+                    end=int(m.end()),
+                )
+            )
             continue
         if len(tok) >= 6 and any(tok.startswith(w) for w in _CONTROL_WORDS):
             for w in _CONTROL_WORDS:
@@ -181,8 +203,8 @@ def _glue_callsign_fragments(tokens: list[TokenSpan]) -> list[TokenSpan]:
         if i + 1 < len(tokens):
             t1 = tokens[i + 1]
             if (
-                _CONTROL_WORDS_RE.match(t0.token) is None
-                and _CONTROL_WORDS_RE.match(t1.token) is None
+                not _is_control_token(t0.token)
+                and not _is_control_token(t1.token)
                 and not _is_report_token(t0.token)
                 and not _is_report_token(t1.token)
                 and not _is_zone_token(t0.token)
@@ -266,7 +288,36 @@ class StreamCqSpotEvent:
     entity: str | None
 
 
-StreamEvent = StreamQsoEvent | StreamCqSpotEvent
+TokenKind = Literal[
+    "CONTROL",
+    "REPORT",
+    "ZONE",
+    "CALLSIGN_CANDIDATE",
+    "ALNUM",
+    "OTHER",
+]
+
+
+class TokenPayload(TypedDict):
+    token: str
+    kind: TokenKind
+    start: int
+    end: int
+    abs_start: int | None
+    abs_end: int | None
+    entity: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class StreamTokensEvent:
+    kind: Literal["TOKENS"]
+    t_s: float | None
+    emit: int | None
+    offset_end: int | None
+    tokens: list[TokenPayload]
+
+
+StreamEvent = StreamTokensEvent | StreamQsoEvent | StreamCqSpotEvent
 
 
 class TokenExtractor:
@@ -302,6 +353,15 @@ class TokenExtractor:
             emit = self._internal_emit
 
         out: list[StreamEvent] = []
+        out.append(
+            StreamTokensEvent(
+                kind="TOKENS",
+                t_s=t_s,
+                emit=int(emit),
+                offset_end=offset_end,
+                tokens=_extract_tokens_payload(rx=rx, offset_end=offset_end),
+            )
+        )
         for spot in _extract_cq_spots(rx):
             if self._running_station is None:
                 self._host_counts[spot] = int(self._host_counts.get(spot, 0)) + 1
@@ -411,6 +471,57 @@ class TokenExtractor:
 
 
 SemanticStreamProcessor = TokenExtractor
+
+
+def _extract_tokens_payload(*, rx: str, offset_end: int | None) -> list[TokenPayload]:
+    base: int | None
+    if offset_end is None:
+        base = None
+    else:
+        base = int(offset_end) - len(rx)
+
+    spans = _tokenize_with_spans(rx)
+    spans = _filter_noise_tokens(spans)
+    out: list[TokenPayload] = []
+    for t in spans:
+        kind = _classify_token_kind(t.token)
+        entity: str | None = None
+        if kind == "CALLSIGN_CANDIDATE":
+            entity = detect_dxcc_entity(t.token)
+        abs_start: int | None
+        abs_end: int | None
+        if base is None:
+            abs_start = None
+            abs_end = None
+        else:
+            abs_start = int(base) + int(t.start)
+            abs_end = int(base) + int(t.end)
+        out.append(
+            {
+                "token": t.token,
+                "kind": kind,
+                "start": int(t.start),
+                "end": int(t.end),
+                "abs_start": abs_start,
+                "abs_end": abs_end,
+                "entity": entity,
+            }
+        )
+    return out
+
+
+def _classify_token_kind(token: str) -> TokenKind:
+    if _is_control_token(token):
+        return "CONTROL"
+    if _is_report_token(token):
+        return "REPORT"
+    if _is_zone_token(token):
+        return "ZONE"
+    if _is_callsign_shape(token) and detect_dxcc_entity(token) is not None:
+        return "CALLSIGN_CANDIDATE"
+    if token.isalnum():
+        return "ALNUM"
+    return "OTHER"
 
 
 def _extract_qso_candidates(
