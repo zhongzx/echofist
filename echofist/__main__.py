@@ -2625,6 +2625,576 @@ def register(
         )
 
 
+@cli.group("ip2geo")
+def ip2geo() -> None:
+    """IP 地理位置：离线 IPv4 → 国家/城市（DB-IP Lite CSV → SQLite）"""
+
+
+@ip2geo.command("about")
+def ip2geo_about() -> None:
+    """显示数据来源与归因信息"""
+    from echofist.core.ip2geo_database import dbip_attribution_text
+
+    console.print(
+        Panel(
+            "\n".join(
+                [
+                    dbip_attribution_text(),
+                    "DB-IP Lite 数据集采用 CC BY 4.0 许可发布。",
+                    "在任何展示/使用查询结果的界面中必须进行归因。",
+                ]
+            ),
+            title="归因（必须）",
+            border_style="yellow",
+        )
+    )
+
+
+@ip2geo.command("build")
+@click.option(
+    "--csv",
+    "csv_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    required=True,
+    help="DB-IP Lite CSV 文件路径（建议使用 ip-to-city-lite CSV）",
+)
+@click.option(
+    "--db",
+    "db_path",
+    type=click.Path(exists=False, dir_okay=False, path_type=Path),
+    default=None,
+    help="SQLite 输出路径（默认写入配置目录）",
+)
+@click.option(
+    "--source",
+    default="dbip-lite",
+    show_default=True,
+    help="数据源标识（用于多数据源共存/替换）",
+)
+@click.option(
+    "--replace/--append",
+    default=True,
+    show_default=True,
+    help="是否替换同一 source 的旧数据",
+)
+def ip2geo_build(
+    csv_path: Path,
+    db_path: Path | None,
+    source: str,
+    replace: bool,
+) -> None:
+    """从 DB-IP Lite CSV 构建本地 SQLite 索引库"""
+    from echofist.core.ip2geo_database import Ip2GeoDatabase, dbip_attribution_text
+
+    db = Ip2GeoDatabase(path=db_path)
+    try:
+        used_db_path = db.path
+        from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+
+        inserted = 0
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            TextColumn("rows={task.completed}"),
+            TimeElapsedColumn(),
+            transient=False,
+        ) as progress:
+            task_id = progress.add_task("导入 SQLite", total=None)
+
+            def _on_import_progress(total_rows: int) -> None:
+                nonlocal inserted
+                inserted = int(total_rows)
+                progress.update(task_id, completed=int(total_rows))
+
+            inserted = db.import_dbip_csv(
+                csv_path=csv_path,
+                source=str(source),
+                replace=bool(replace),
+                progress_callback=_on_import_progress,
+            )
+        stats = db.stats()
+    finally:
+        db.close()
+
+    console.print(
+        Panel(
+            "\n".join(
+                [
+                    f"CSV: {csv_path}",
+                    f"DB: {used_db_path}",
+                    f"source: {source}",
+                    f"导入行数: {inserted}",
+                    f"库内总行数: {stats['rows']}",
+                    dbip_attribution_text(),
+                ]
+            ),
+            title="ip2geo 构建完成",
+            border_style="green",
+        )
+    )
+
+
+@ip2geo.command("fetch")
+@click.option(
+    "--out-dir",
+    type=click.Path(exists=False, file_okay=False, dir_okay=True, path_type=Path),
+    default=Path(".cache"),
+    show_default=True,
+    help="下载文件保存目录（建议放 .cache/）",
+)
+@click.option(
+    "--overwrite/--no-overwrite",
+    default=False,
+    show_default=True,
+    help="目标文件存在时是否覆盖",
+)
+@click.option(
+    "--build/--no-build",
+    default=True,
+    show_default=True,
+    help="下载后是否自动导入 SQLite（--no-build 仅用于调试）",
+)
+@click.option(
+    "--keep-download/--delete-download",
+    default=False,
+    show_default=True,
+    help="导入成功后是否保留下载文件（默认删除以节省磁盘）",
+)
+@click.option(
+    "--db",
+    "db_path",
+    type=click.Path(exists=False, dir_okay=False, path_type=Path),
+    default=Path(".cache/ip2geo.sqlite3"),
+    show_default=True,
+    help="SQLite 输出路径",
+)
+@click.option(
+    "--source",
+    default="dbip-city-lite",
+    show_default=True,
+    help="数据源标识（用于多数据源共存/替换）",
+)
+@click.option(
+    "--cleanup-days",
+    type=click.IntRange(0, 3650),
+    default=14,
+    show_default=True,
+    help="清理缓存目录中超过 N 天的残留下载/临时文件（0 表示不清理）",
+)
+@click.option(
+    "--force/--no-force",
+    default=False,
+    show_default=True,
+    help="忽略本地导入记录，强制重新下载并导入",
+)
+def ip2geo_fetch(
+    out_dir: Path,
+    overwrite: bool,
+    build: bool,
+    keep_download: bool,
+    db_path: Path,
+    source: str,
+    cleanup_days: int,
+    force: bool,
+) -> None:
+    """自动解析最新 DB-IP City Lite 下载链接并拉取到本地"""
+    from echofist.core.ip2geo_database import (
+        Ip2GeoDatabase,
+        dbip_attribution_text,
+        download_url_to_file,
+        resolve_latest_dbip_city_lite_csv_gz_url,
+    )
+
+    url = resolve_latest_dbip_city_lite_csv_gz_url()
+    file_name = str(url).rstrip("/").split("/")[-1]
+    dest = Path(out_dir) / file_name
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    download_skipped = bool(dest.exists() and not overwrite)
+
+    latest_url_key = f"ip2geo.{source}.latest_url"
+    latest_file_key = f"ip2geo.{source}.latest_file_name"
+    latest_import_ts_key = f"ip2geo.{source}.latest_import_ts"
+
+    db_for_meta = Ip2GeoDatabase(path=db_path)
+    try:
+        prev_url = db_for_meta.get_meta(latest_url_key)
+        prev_file = db_for_meta.get_meta(latest_file_key)
+        prev_ts = db_for_meta.get_meta(latest_import_ts_key)
+    finally:
+        db_for_meta.close()
+
+    if (not force) and prev_url == url and build:
+        lines = [
+            f"url: {url}",
+            f"db: {db_path}",
+            f"source: {source}",
+            "状态: 已是最新，跳过下载/导入",
+        ]
+        if prev_file:
+            lines.append(f"上次文件: {prev_file}")
+        if prev_ts:
+            lines.append(f"上次导入: {prev_ts}")
+        lines.append(dbip_attribution_text())
+        console.print(
+            Panel(
+                "\n".join(lines),
+                title="ip2geo 已是最新",
+                border_style="green",
+            )
+        )
+        return
+
+    t0 = time.perf_counter()
+    with click.progressbar(
+        length=1,
+        label="下载 DB-IP City Lite",
+        show_eta=True,
+        show_percent=True,
+        width=36,
+    ) as bar:
+        progress_state: dict[str, int | bool] = {
+            "last": 0,
+            "length_set": False,
+        }
+
+        def _on_download_progress(written: int, total: int | None) -> None:
+            if total is not None and not bool(progress_state["length_set"]):
+                bar.length = int(total)
+                progress_state["length_set"] = True
+            delta = int(written) - int(progress_state["last"])
+            if delta > 0:
+                bar.update(delta)
+                progress_state["last"] = int(written)
+
+        downloaded = download_url_to_file(
+            url,
+            dest_path=dest,
+            overwrite=bool(overwrite),
+            progress_callback=_on_download_progress,
+        )
+        if not bool(progress_state["length_set"]):
+            bar.update(1)
+    download_ms = (time.perf_counter() - t0) * 1000.0
+
+    inserted = 0
+    stats: dict[str, int] | None = None
+    build_ms: float | None = None
+    if build:
+        db = Ip2GeoDatabase(path=db_path)
+        try:
+            t1 = time.perf_counter()
+            from rich.progress import (
+                Progress,
+                SpinnerColumn,
+                TextColumn,
+                TimeElapsedColumn,
+            )
+
+            inserted = 0
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                TextColumn("rows={task.completed}"),
+                TimeElapsedColumn(),
+                transient=False,
+            ) as progress:
+                task_id = progress.add_task("导入 SQLite", total=None)
+
+                def _on_import_progress(total_rows: int) -> None:
+                    nonlocal inserted
+                    inserted = int(total_rows)
+                    progress.update(task_id, completed=int(total_rows))
+
+                inserted = db.import_dbip_csv(
+                    csv_path=downloaded,
+                    source=str(source),
+                    replace=True,
+                    progress_callback=_on_import_progress,
+                )
+            build_ms = (time.perf_counter() - t1) * 1000.0
+            stats = db.stats()
+            db.set_meta(latest_url_key, url)
+            db.set_meta(latest_file_key, file_name)
+            db.set_meta(latest_import_ts_key, str(int(time.time())))
+            db.record_import(
+                source=str(source),
+                url=str(url),
+                file_name=str(file_name),
+                rows=int(inserted),
+                download_ms=float(download_ms),
+                import_ms=None if build_ms is None else float(build_ms),
+            )
+        finally:
+            db.close()
+
+        if not keep_download:
+            try:
+                downloaded.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    if cleanup_days > 0:
+        deadline = time.time() - float(cleanup_days) * 86400.0
+        for p in Path(out_dir).glob("*.part"):
+            try:
+                if p.stat().st_mtime < deadline:
+                    p.unlink(missing_ok=True)
+            except Exception:
+                pass
+        for p in Path(out_dir).glob("dbip-*-lite-*.csv.gz"):
+            try:
+                if p.stat().st_mtime < deadline:
+                    p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    lines: list[str] = [
+        f"url: {url}",
+        f"file: {downloaded}",
+        f"下载耗时: {download_ms:.1f} ms",
+    ]
+    if download_skipped:
+        lines.append("下载: 已存在，跳过网络下载")
+    if build:
+        lines.extend(
+            [
+                f"db: {db_path}",
+                f"source: {source}",
+                f"导入行数: {inserted}",
+                f"导入耗时: {0.0 if build_ms is None else build_ms:.1f} ms",
+                f"库内总行数: {0 if stats is None else stats['rows']}",
+            ]
+        )
+        if not keep_download:
+            lines.append("下载文件: 已删除（导入成功后清理）")
+    lines.append(dbip_attribution_text())
+    console.print(
+        Panel("\n".join(lines), title="ip2geo 拉取完成", border_style="green")
+    )
+
+
+@ip2geo.command("cache-clean")
+@click.option(
+    "--dir",
+    "cache_dir",
+    type=click.Path(exists=True, file_okay=False, dir_okay=True, path_type=Path),
+    default=Path(".cache"),
+    show_default=True,
+    help="要清理的缓存目录",
+)
+@click.option(
+    "--days",
+    type=click.IntRange(0, 3650),
+    default=14,
+    show_default=True,
+    help="删除超过 N 天的下载/临时文件（0 表示不清理）",
+)
+def ip2geo_cache_clean(cache_dir: Path, days: int) -> None:
+    """清理 ip2geo 缓存目录中的残留下载/临时文件"""
+    if days <= 0:
+        console.print(Panel("days=0，未执行清理", border_style="yellow"))
+        return
+
+    deadline = time.time() - float(days) * 86400.0
+    deleted = 0
+    scanned = 0
+    patterns = ["*.part", "dbip-*-lite-*.csv.gz", "dbip-*-lite-*.mmdb.gz"]
+    for pat in patterns:
+        for p in Path(cache_dir).glob(pat):
+            scanned += 1
+            try:
+                if p.stat().st_mtime < deadline:
+                    p.unlink(missing_ok=True)
+                    deleted += 1
+            except Exception:
+                pass
+    console.print(
+        Panel(
+            "\n".join([f"dir: {cache_dir}", f"扫描: {scanned}", f"删除: {deleted}"]),
+            title="ip2geo 缓存清理完成",
+            border_style="green",
+        )
+    )
+
+
+@ip2geo.command("lookup")
+@click.option("--ip", "ip_value", required=True, help="IPv4 地址，例如 8.8.8.8")
+@click.option(
+    "--db",
+    "db_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="SQLite 路径（默认读取配置目录下的库）",
+)
+@click.option(
+    "--source",
+    default=None,
+    help="限定查询的数据源标识（可选）",
+)
+def ip2geo_lookup(ip_value: str, db_path: Path | None, source: str | None) -> None:
+    """查询 IPv4 对应的大致地理位置"""
+    from echofist.core.ip2geo_database import Ip2GeoDatabase, dbip_attribution_text
+
+    db = Ip2GeoDatabase(path=db_path)
+    try:
+        used_db_path = db.path
+        started = time.perf_counter()
+        rec = db.lookup_ipv4(ip_value, source=source)
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+    finally:
+        db.close()
+
+    if rec is None:
+        console.print(
+            Panel(
+                "\n".join(
+                    [f"IP: {ip_value}", "未命中（可能是私网/保留地址或库未覆盖）"]
+                ),
+                title="ip2geo 查询结果",
+                border_style="red",
+            )
+        )
+        return
+
+    table = Table(title="ip2geo 查询结果")
+    table.add_column("字段")
+    table.add_column("值")
+    table.add_row("IP", str(ip_value))
+    table.add_row("范围", f"{rec.ip_from} - {rec.ip_to}")
+    table.add_row("国家", f"{rec.country_name or ''} ({rec.country_code or ''})")
+    table.add_row("地区", rec.region or "")
+    table.add_row("城市", rec.city or "")
+    table.add_row("纬度", "" if rec.latitude is None else f"{rec.latitude:.6f}")
+    table.add_row("经度", "" if rec.longitude is None else f"{rec.longitude:.6f}")
+    table.add_row("source", rec.source)
+    table.add_row("updated_ts", str(rec.updated_ts))
+    table.add_row("耗时", f"{elapsed_ms:.3f} ms")
+    console.print(table)
+    console.print(
+        Panel(
+            "\n".join([str(used_db_path), dbip_attribution_text()]),
+            border_style="yellow",
+        )
+    )
+
+
+@ip2geo.command("lookup-server")
+@click.option(
+    "--server",
+    "servers",
+    multiple=True,
+    required=True,
+    help="KiwiSDR 服务器（host:port）；host 可为 IPv4 或域名",
+)
+@click.option(
+    "--db",
+    "db_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=Path(".cache/ip2geo.sqlite3"),
+    show_default=True,
+    help="SQLite 路径（默认使用 .cache/ip2geo.sqlite3）",
+)
+@click.option(
+    "--source",
+    default="dbip-city-lite",
+    show_default=True,
+    help="限定查询的数据源标识（可选）",
+)
+def ip2geo_lookup_server(servers: tuple[str, ...], db_path: Path, source: str) -> None:
+    """对 KiwiSDR 服务器进行 DNS 解析并查询离线地理位置（验收用）"""
+    import socket
+
+    from echofist.core.ip2geo_database import Ip2GeoDatabase, dbip_attribution_text
+
+    table = Table(title="共享电台 IP → 城市/经纬度（离线库）")
+    table.add_column("server")
+    table.add_column("ipv4")
+    table.add_column("region")
+    table.add_column("city")
+    table.add_column("lat,lon")
+    table.add_column("dns(ms)")
+    table.add_column("lookup(ms)")
+    table.add_column("status")
+
+    db = Ip2GeoDatabase(path=db_path)
+    try:
+        for s in servers:
+            server = str(s).strip()
+            host = server.split(":", 1)[0].strip()
+            dns_ms: float | None = None
+            lookup_ms: float | None = None
+            ip: str | None = None
+            status = ""
+
+            t0 = time.perf_counter()
+            try:
+                socket.inet_aton(host)
+                ip = host
+            except OSError:
+                try:
+                    infos = socket.getaddrinfo(host, None, family=socket.AF_INET)
+                    if infos:
+                        ip = str(infos[0][4][0])
+                except OSError as e:
+                    status = f"dns_fail: {e}"
+            dns_ms = (time.perf_counter() - t0) * 1000.0
+
+            if ip is None:
+                table.add_row(
+                    server,
+                    "",
+                    "",
+                    "",
+                    "",
+                    f"{dns_ms:.2f}",
+                    "",
+                    status or "no_ipv4",
+                )
+                continue
+
+            t1 = time.perf_counter()
+            rec = db.lookup_ipv4(ip, source=source)
+            lookup_ms = (time.perf_counter() - t1) * 1000.0
+
+            if rec is None:
+                table.add_row(
+                    server,
+                    ip,
+                    "",
+                    "",
+                    "",
+                    f"{dns_ms:.2f}",
+                    f"{lookup_ms:.3f}",
+                    "miss",
+                )
+                continue
+
+            latlon = ""
+            if rec.latitude is not None and rec.longitude is not None:
+                latlon = f"{rec.latitude:.4f},{rec.longitude:.4f}"
+            table.add_row(
+                server,
+                ip,
+                rec.region or "",
+                rec.city or "",
+                latlon,
+                f"{dns_ms:.2f}",
+                f"{lookup_ms:.3f}",
+                "ok",
+            )
+    finally:
+        db.close()
+
+    console.print(table)
+    console.print(
+        Panel(
+            "\n".join([str(db_path), dbip_attribution_text()]),
+            border_style="yellow",
+        )
+    )
+
+
 @cli.command()
 @click.option("--server", "-s", required=True, help="KiwiSDR服务器地址")
 @click.option("--freq", "-f", type=float, default=7.023, help="频率 (MHz)")
