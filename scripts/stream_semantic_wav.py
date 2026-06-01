@@ -7,7 +7,7 @@ import time
 
 from echofist.core.audio_io import read_wav_pcm16_mono
 from echofist.core.morse_decoder import GgMorseStreamDecoder, gg_decode_mono
-from echofist.core.semantic_processor import SemanticStreamProcessor
+from echofist.core.semantic_processor import TokenExtractor
 
 
 def _normalize_piece(raw: str) -> str:
@@ -146,7 +146,7 @@ def _maybe_sleep_realtime(*, realtime: bool, started_at: float, fed_s: float) ->
 def _emit_and_process(
     *,
     line: str,
-    semantic: SemanticStreamProcessor,
+    semantic: TokenExtractor,
     qsos: list[dict[str, str]],
     show_rx: bool,
     show_qso: bool,
@@ -198,7 +198,7 @@ def _emit_sliding_window(
     offset_end: int,
     emit: int,
     time_s: float,
-    semantic: SemanticStreamProcessor,
+    semantic: TokenExtractor,
     qsos: list[dict[str, str]],
     show_rx: bool,
     show_qso: bool,
@@ -251,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
         decode_freq_max_hz=float(args.decode_freq_max_hz),
     )
 
-    semantic = SemanticStreamProcessor(
+    semantic = TokenExtractor(
         rx_window_chars=int(args.rx_window_chars),
         stable_emits=int(args.stable_emits),
         boundary_guard_chars=int(args.boundary_guard_chars),

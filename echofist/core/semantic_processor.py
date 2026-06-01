@@ -269,7 +269,7 @@ class StreamCqSpotEvent:
 StreamEvent = StreamQsoEvent | StreamCqSpotEvent
 
 
-class SemanticStreamProcessor:
+class TokenExtractor:
     def __init__(
         self,
         *,
@@ -408,6 +408,9 @@ class SemanticStreamProcessor:
             if _is_similar_callsign(a, b):
                 return (a if len(a) >= len(b) else b, zone)
         return key
+
+
+SemanticStreamProcessor = TokenExtractor
 
 
 def _extract_qso_candidates(

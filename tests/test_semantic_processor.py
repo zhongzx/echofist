@@ -3,10 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from echofist.core.callsign_prefix_rules import detect_dxcc_entity
-from echofist.core.semantic_processor import (
-    SemanticStreamProcessor,
-    clean_and_extract_qso,
-)
+from echofist.core.semantic_processor import TokenExtractor, clean_and_extract_qso
 
 
 def _read_test_raw_rx_text() -> str:
@@ -49,7 +46,7 @@ def test_clean_and_extract_qso_is_stubbed() -> None:
 
 def test_semantic_stream_processor_emits_qsos_incrementally() -> None:
     raw = _read_test_raw_rx_text()
-    proc = SemanticStreamProcessor(
+    proc = TokenExtractor(
         rx_window_chars=96,
         stable_emits=1,
         boundary_guard_chars=0,
