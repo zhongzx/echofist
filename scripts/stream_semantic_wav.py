@@ -48,7 +48,145 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--calibrate-seconds", type=float, default=12.0)
     p.add_argument("--keep-last-lines", type=int, default=8)
     p.add_argument("--realtime", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--show-rx", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--show-qso", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--final-json",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     return p
+
+
+def _calibrate_lock(
+    *,
+    samples,
+    sample_rate: int,
+    locked_pitch_hz: float,
+    locked_wpm: float,
+    calibrate: bool,
+    calibrate_seconds: float,
+    decode_max_cost: float,
+    decode_freq_min_hz: float,
+    decode_freq_max_hz: float,
+) -> tuple[float, float]:
+    if not calibrate:
+        return locked_pitch_hz, locked_wpm
+    if locked_pitch_hz > 0.0 and locked_wpm > 0.0:
+        return locked_pitch_hz, locked_wpm
+
+    sr_i = int(sample_rate)
+    cal_s = max(1.0, float(calibrate_seconds))
+    cal_n = int(round(cal_s * float(sr_i)))
+    cal_n = max(1, min(int(samples.size), int(cal_n)))
+    cal_x = samples[:cal_n]
+    cal = gg_decode_mono(
+        cal_x,
+        sample_rate=int(sr_i),
+        history_s=3.0,
+        freq_min_hz=float(decode_freq_min_hz),
+        freq_max_hz=float(decode_freq_max_hz),
+        wpm_min=12,
+        wpm_max=40,
+        coarse_wpm_step=5,
+        min_on_dits=0.4,
+        min_off_dits=0.25,
+        update_cost_gate=1.0,
+        emit_cost_gate=float(decode_max_cost),
+        full_search_period_frames=4,
+        tracking_level_delta=10,
+    )
+    if locked_pitch_hz <= 0.0 and float(cal.pitch_hz) > 0.0:
+        locked_pitch_hz = float(cal.pitch_hz)
+    if locked_wpm <= 0.0 and float(cal.speed_wpm) > 0.0:
+        locked_wpm = float(cal.speed_wpm)
+    return locked_pitch_hz, locked_wpm
+
+
+def _build_stream_decoder(
+    *,
+    sample_rate: int,
+    locked_pitch_hz: float,
+    locked_wpm: float,
+    decode_max_cost: float,
+    decode_freq_min_hz: float,
+    decode_freq_max_hz: float,
+) -> GgMorseStreamDecoder:
+    sr_i = int(sample_rate)
+    return GgMorseStreamDecoder(
+        sample_rate_in=sr_i,
+        history_s=3.0,
+        frequency_hz=float(locked_pitch_hz),
+        speed_wpm=float(locked_wpm),
+        freq_min_hz=float(decode_freq_min_hz),
+        freq_max_hz=float(decode_freq_max_hz),
+        wpm_min=12,
+        wpm_max=40,
+        coarse_wpm_step=5,
+        min_on_dits=0.4,
+        min_off_dits=0.25,
+        emit_cost_gate=float(decode_max_cost),
+        full_search_period_frames=4,
+        tracking_level_delta=10,
+    )
+
+
+def _maybe_sleep_realtime(*, realtime: bool, started_at: float, fed_s: float) -> None:
+    if not realtime:
+        return
+    target = started_at + float(fed_s)
+    delay = target - time.monotonic()
+    if delay > 0:
+        time.sleep(min(0.25, float(delay)))
+
+
+def _emit_and_process(
+    *,
+    line: str,
+    semantic: SemanticStreamProcessor,
+    qsos: list[dict[str, str]],
+    show_rx: bool,
+    show_qso: bool,
+) -> None:
+    if show_rx:
+        print(line, file=sys.stderr, flush=True)
+    events = semantic.feed(line)
+    for ev in events:
+        qsos.append(ev.qso)
+        if show_qso:
+            print(
+                json.dumps(
+                    {"t_s": ev.t_s, "emit": ev.emit, "qso": ev.qso},
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+
+
+def _drain_window(
+    *,
+    window: str,
+    time_s: float,
+    emit_windows: int,
+    semantic: SemanticStreamProcessor,
+    qsos: list[dict[str, str]],
+    show_rx: bool,
+    show_qso: bool,
+) -> tuple[str, int]:
+    while len(window) >= 32:
+        emit_windows += 1
+        head = window[:32]
+        line = f"{float(time_s):7.1f}s emit={emit_windows} rx={head!r}"
+        _emit_and_process(
+            line=line,
+            semantic=semantic,
+            qsos=qsos,
+            show_rx=show_rx,
+            show_qso=show_qso,
+        )
+        window = window[32:]
+    return window, emit_windows
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -66,47 +204,24 @@ def main(argv: list[str] | None = None) -> int:
     locked_pitch_hz = float(args.decode_freq_hz) if args.decode_freq_hz else -1.0
     locked_wpm = float(args.decode_wpm) if args.decode_wpm else -1.0
 
-    if bool(args.calibrate) and (locked_pitch_hz <= 0.0 or locked_wpm <= 0.0):
-        cal_s = max(1.0, float(args.calibrate_seconds))
-        cal_n = int(round(cal_s * float(sr_i)))
-        cal_n = max(1, min(int(samples.size), int(cal_n)))
-        cal_x = samples[:cal_n]
-        cal = gg_decode_mono(
-            cal_x,
-            sample_rate=int(sr_i),
-            history_s=3.0,
-            freq_min_hz=float(args.decode_freq_min_hz),
-            freq_max_hz=float(args.decode_freq_max_hz),
-            wpm_min=12,
-            wpm_max=40,
-            coarse_wpm_step=5,
-            min_on_dits=0.4,
-            min_off_dits=0.25,
-            update_cost_gate=1.0,
-            emit_cost_gate=float(args.decode_max_cost),
-            full_search_period_frames=4,
-            tracking_level_delta=10,
-        )
-        if locked_pitch_hz <= 0.0 and float(cal.pitch_hz) > 0.0:
-            locked_pitch_hz = float(cal.pitch_hz)
-        if locked_wpm <= 0.0 and float(cal.speed_wpm) > 0.0:
-            locked_wpm = float(cal.speed_wpm)
-
-    decoder = GgMorseStreamDecoder(
-        sample_rate_in=sr_i,
-        history_s=3.0,
-        frequency_hz=float(locked_pitch_hz),
-        speed_wpm=float(locked_wpm),
-        freq_min_hz=float(args.decode_freq_min_hz),
-        freq_max_hz=float(args.decode_freq_max_hz),
-        wpm_min=12,
-        wpm_max=40,
-        coarse_wpm_step=5,
-        min_on_dits=0.4,
-        min_off_dits=0.25,
-        emit_cost_gate=float(args.decode_max_cost),
-        full_search_period_frames=4,
-        tracking_level_delta=10,
+    locked_pitch_hz, locked_wpm = _calibrate_lock(
+        samples=samples,
+        sample_rate=sr_i,
+        locked_pitch_hz=locked_pitch_hz,
+        locked_wpm=locked_wpm,
+        calibrate=bool(args.calibrate),
+        calibrate_seconds=float(args.calibrate_seconds),
+        decode_max_cost=float(args.decode_max_cost),
+        decode_freq_min_hz=float(args.decode_freq_min_hz),
+        decode_freq_max_hz=float(args.decode_freq_max_hz),
+    )
+    decoder = _build_stream_decoder(
+        sample_rate=sr_i,
+        locked_pitch_hz=locked_pitch_hz,
+        locked_wpm=locked_wpm,
+        decode_max_cost=float(args.decode_max_cost),
+        decode_freq_min_hz=float(args.decode_freq_min_hz),
+        decode_freq_max_hz=float(args.decode_freq_max_hz),
     )
 
     semantic = SemanticStreamProcessor(keep_last_lines=int(args.keep_last_lines))
@@ -117,11 +232,11 @@ def main(argv: list[str] | None = None) -> int:
     started_at = time.monotonic()
     fed_s = 0.0
     for i in range(0, int(samples.size), int(chunk_n)):
-        if bool(args.realtime):
-            target = started_at + fed_s
-            delay = target - time.monotonic()
-            if delay > 0:
-                time.sleep(min(0.25, float(delay)))
+        _maybe_sleep_realtime(
+            realtime=bool(args.realtime),
+            started_at=started_at,
+            fed_s=fed_s,
+        )
 
         chunk = samples[i : i + int(chunk_n)]
         if chunk.size == 0:
@@ -134,28 +249,32 @@ def main(argv: list[str] | None = None) -> int:
             continue
 
         window += text
-        while len(window) >= 32:
-            emit_windows += 1
-            head = window[:32]
-            t_s = float(i) / float(sr_i)
-            line = f"{t_s:7.1f}s emit={emit_windows} rx={head!r}"
-            events = semantic.feed(line)
-            qsos.extend([ev.qso for ev in events])
-            window = window[32:]
+        window, emit_windows = _drain_window(
+            window=window,
+            time_s=float(i) / float(sr_i),
+            emit_windows=emit_windows,
+            semantic=semantic,
+            qsos=qsos,
+            show_rx=bool(args.show_rx),
+            show_qso=bool(args.show_qso),
+        )
 
     tail = decoder.flush(tail_s=0.6)
     tail_text = _normalize_piece(str(tail.text))
     if tail_text:
         window += tail_text
-        while len(window) >= 32:
-            emit_windows += 1
-            head = window[:32]
-            line = f"{fed_s:7.1f}s emit={emit_windows} rx={head!r}"
-            events = semantic.feed(line)
-            qsos.extend([ev.qso for ev in events])
-            window = window[32:]
+        window, emit_windows = _drain_window(
+            window=window,
+            time_s=fed_s,
+            emit_windows=emit_windows,
+            semantic=semantic,
+            qsos=qsos,
+            show_rx=bool(args.show_rx),
+            show_qso=bool(args.show_qso),
+        )
 
-    print(json.dumps(qsos, indent=2, ensure_ascii=False))
+    if bool(args.final_json):
+        print(json.dumps(qsos, indent=2, ensure_ascii=False), flush=True)
     return 0
 
 
